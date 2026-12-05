@@ -13,12 +13,46 @@ import threading
 import urllib.request
 from typing import Any
 
-# 回答末尾の独立した <say>...</say> のみを抽出（本文中のタグ解説を巻き込まない）
+# 回答末尾付近の独立した <say>...</say> を抽出（末尾に #prompt: ボタン行や空白が続いても許容）
 _TAIL_SAY_RE = re.compile(
-    r'\s*<say(?:\s+voice=["\']?([a-zA-Z0-9_-]+)["\']?)?\s*>((?:(?!</?say\b).)*?)</say>\s*$',
-    re.IGNORECASE | re.DOTALL,
+    r'\s*<say(?:\s+voice=["\']?([a-zA-Z0-9_-]+)["\']?)?\s*>((?:(?!</?say\b).)*?)</say>([\s\S]{0,200})$',
+    re.IGNORECASE,
 )
 MAX_SAY_CHARS = 240
+
+# Hermes 等の裏処理（メモリ振り返り・タイトル生成・要約圧縮）で勝手に音声発火するのを防ぐ判定キーワード
+_BG_PROMPT_MARKERS = (
+    "review the conversation",
+    "self-improvement",
+    "nothing to save",
+    "generate a short title",
+    "generate a concise title",
+    "session title",
+    "summarize the conversation",
+    "conversation summary",
+    "memory review",
+    "skill review",
+    "background review",
+    "worth saving to memory",
+)
+
+
+def is_background_request(messages: list[dict[str, Any]]) -> bool:
+    """メモリ振り返り・タイトル生成・要約などの裏処理リクエストかどうかを判定する。"""
+    if not messages:
+        return False
+    # 直近の user メッセージおよび system メッセージ先頭を軽く確認
+    check_texts: list[str] = []
+    if messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+        check_texts.append(messages[0]["content"][:600].lower())
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                check_texts.append(c[:600].lower())
+            break
+    joined = "\n".join(check_texts)
+    return any(marker in joined for marker in _BG_PROMPT_MARKERS)
 
 
 def say_system_instruction(cfg: dict[str, Any]) -> str:
@@ -31,13 +65,14 @@ def say_system_instruction(cfg: dict[str, Any]) -> str:
     )
 
 
-def process_say_output(text: str, cfg: dict[str, Any]) -> str:
+def process_say_output(text: str, cfg: dict[str, Any], suppress_speech: bool = False) -> str:
     """
     @title <say> タグの抽出・表示整形・非同期再生
-    @description enabled=true なら Irodori (/say) へ非同期送信し、表示用テキストを返す。
-                 enabled=false なら送信せず、万一タグが混ざっていた場合だけ除去する。
+    @description enabled=true かつ suppress_speech=false なら Irodori (/say) へ非同期送信し、表示用テキストを返す。
+                 無効時や裏処理時は音声送信せず、タグのみ除去する。
     @param text モデルからの最終回答テキスト
-    @param cfg router.yaml の irodori_tts セクション
+    @param cfg router.json の irodori_tts セクション
+    @param suppress_speech True の場合は発話せずタグのみ除去する（裏処理抑止用）
     @returns ユーザー表示用の整形済みテキスト
     """
     if not text:
@@ -47,9 +82,18 @@ def process_say_output(text: str, cfg: dict[str, Any]) -> str:
     if not match:
         return text
 
-    enabled = bool(cfg.get("enabled", False))
-    body = text[: match.start()].rstrip()
+    trailing = (match.group(3) or "").strip()
+    # コードブロック内の解説例（後ろに ``` がある等）は誤爆を避けるためスキップ
+    if "```" in trailing:
+        return text
+
+    before = text[: match.start()].rstrip()
+    body = f"{before}\n\n{trailing}".strip() if trailing else before
     spoken = " ".join((match.group(2) or "").split()).strip()
+
+    enabled = bool(cfg.get("enabled", False)) and not suppress_speech
+    if body.lstrip().startswith(("Self-improvement review", "Nothing to save", "Skipped:")):
+        enabled = False
     if not enabled:
         return body or text.strip()
 

@@ -27,7 +27,7 @@ from anthropic_backend import call_anthropic
 from api_key_store import get_api_key
 from decision_router import decide_route
 from gemini_image_backend import call_gemini_image
-from irodori_say import process_say_output, say_system_instruction
+from irodori_say import is_background_request, process_say_output, say_system_instruction
 from live_backend import GeminiLiveBackend
 from local_pii_guard import check_pii_locally
 from openai_backend import call_openai_compat
@@ -507,7 +507,12 @@ async def chat_completions(request: Request):
     backend_cfg = backends_cfg[chosen_name]
     backend_type = str(backend_cfg.get("type") or "gemini_live")
     tts_cfg = cfg.get("irodori_tts") or {}
-    say_parts = [p for p in (_local_ui_system_instruction(cfg), say_system_instruction(tts_cfg)) if p]
+    is_bg = is_background_request(tagged_messages)
+    say_parts = (
+        []
+        if is_bg
+        else [p for p in (_local_ui_system_instruction(cfg), say_system_instruction(tts_cfg)) if p]
+    )
     say_inst = "\n\n".join(say_parts)
 
     # ------------------------------------------------------------------
@@ -562,7 +567,7 @@ async def chat_completions(request: Request):
     final_content = "".join(content_parts).strip()
     final_reasoning = "\n\n".join(p for p in reasoning_parts if p).strip()
     if final_content and not out_tool_calls:
-        final_content = process_say_output(final_content, tts_cfg)
+        final_content = process_say_output(final_content, tts_cfg, suppress_speech=is_bg)
         if current_turn_tags and st_cfg.get("show_replaced_badge", True):
             tags_str = "・".join(current_turn_tags)
             badge = f"> 🛡️ {tags_str}が含まれていたので置き換えておきました"

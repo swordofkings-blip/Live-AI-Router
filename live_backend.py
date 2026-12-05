@@ -83,6 +83,7 @@ def _convert_tools(
     openai_tools: list[dict[str, Any]] | None,
     non_blocking: bool = False,
     enable_think_tool: bool = True,
+    require_say: bool = False,
 ) -> list[dict[str, Any]]:
     decls: list[dict[str, Any]] = []
     for tool in openai_tools or []:
@@ -112,12 +113,17 @@ def _convert_tools(
             "required": ["note"],
         },
     }
+    md_desc = (
+        "完全な日本語Markdown回答（回答の最後に必ず1〜2文の短い <say>...</say> 音声通知を添えること）"
+        if require_say
+        else "完全な日本語Markdown回答"
+    )
     reply_decl: dict[str, Any] = {
         "name": VIRTUAL_REPLY_TOOL,
         "description": "ユーザーへの最終テキスト回答を出力する。音声で喋らず、回答全文をmarkdown引数で返す。",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"markdown": {"type": "STRING", "description": "完全な日本語Markdown回答"}},
+            "properties": {"markdown": {"type": "STRING", "description": md_desc}},
             "required": ["markdown"],
         },
     }
@@ -341,7 +347,12 @@ class GeminiLiveBackend:
         thinking_cfg = _build_thinking_config(model_name, reasoning_effort)
         non_blocking = bool(thinking_cfg and "thinkingLevel" in thinking_cfg)
         think_enabled = str(reasoning_effort or "medium").strip().lower() not in ("none", "off", "0")
-        tools_payload = _convert_tools(openai_tools, non_blocking=non_blocking, enable_think_tool=think_enabled)
+        tools_payload = _convert_tools(
+            openai_tools,
+            non_blocking=non_blocking,
+            enable_think_tool=think_enabled,
+            require_say=("VOICE NOTIFY" in say_instruction),
+        )
 
         gen_cfg: dict[str, Any] = {"responseModalities": ["AUDIO"]}
         if thinking_cfg:
