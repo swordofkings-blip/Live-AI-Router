@@ -134,4 +134,5 @@ model:
 
 ## おすすめ併用プラグイン：`gemini-rag`（Hermes Agent 向け）
 
-Google API キーを使う場合は、別リポジトリの Hermes Agent プラグイン **`gemini-rag`**（Gemini Embedding 2 & 1 ＋ Decisions API による価値判定・並列リランカー付き長期記憶 RAG）との併用をおすすめします。Live AI Router と同じ Google API キーで長期記憶まで一気通貫で強化できます。
+Google API キーを使う場合は、別リポジトリの Hermes Agent プラグイン **`gemini-rag`**（Gemini Embedding 2 & 1 ＋ Decisions API による価値判定・並列リランカー付き長期記憶 RAG）との併用をおすすめします。Live AI Router と同じ Google API キーで長期記憶まで一気通貫で強化できます。  
+※ すでに他の長期記憶・RAG システム（MemT / Mem0 等）を導入している場合は、記憶の重複注入や競合を防ぐため併用せずどちらか一方を選んでください。
