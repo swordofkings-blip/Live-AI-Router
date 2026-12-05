@@ -111,6 +111,7 @@ Leave them OFF in `/settings` if you don't need them.
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)**: Local OpenAI-compatible inference server (`llama-server`) for GGUF models.
 - **[Qwen3Guard-Gen-4B](https://huggingface.co/Qwen/Qwen3Guard-Gen-4B)**: Multilingual (119 languages) generative safety & PII guardrail model by the Qwen team.
+  - *For CPU-only machines without a GPU, the lightweight **[Qwen3Guard-Gen-0.6B](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B)** is recommended (or you can simply leave Stage 2 OFF in `/settings`).*
 
 1. Place a GGUF quantization of `Qwen3Guard-Gen-4B` (e.g. `Qwen3Guard-Gen-4B.Q4_K_M.gguf`, ~2.53 GB) into `models/`.
 2. Start `llama-server` on port `8087` (or run `.\start-guard.ps1` on Windows):

@@ -113,6 +113,7 @@ model:
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)**：ローカルで GGUF モデルを高速推論できる OpenAI 互換サーバー（`llama-server`）。
 - **[Qwen3Guard-Gen-4B](https://huggingface.co/Qwen/Qwen3Guard-Gen-4B)**：Qwen チーム製の 119 言語対応ガードレールモデル。日本語の個人情報（PII）や安全性をローカル判定できます。
+  - ※ GPU がない環境（CPU のみ）では、軽量な **[Qwen3Guard-Gen-0.6B](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B)** の導入をおすすめします（または `/settings` で Stage 2 を OFF にして利用できます）。
 
 1. `Qwen3Guard-Gen-4B` の GGUF 量子化版（例: `Qwen3Guard-Gen-4B.Q4_K_M.gguf`、約 2.53 GB）を `models/` へ配置します。
 2. `llama-server` をポート `8087` で起動します（Windows なら `.\start-guard.ps1` でも可）：
