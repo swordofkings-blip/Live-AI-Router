@@ -1,0 +1,16 @@
+# 機密情報・ローカル個人設定（絶対に配布・コミットしない）
+api_keys.json
+tags.json
+tags.yaml
+router.json
+router.yaml
+.env
+*.env
+
+# 生成物・モデル・キャッシュ
+models/
+generated/
+__pycache__/
+*.pyc
+.venv/
+venv/

@@ -1,0 +1,589 @@
+"""
+@title Stage 4a: Gemini Live API バックエンド (live_backend.py)
+@description 既存の gemini-live-proxy で実証済みの Live API 制御
+             （仮想 emit_text_response / ツール前仮想 think / <think> 分離 /
+               WebSocket 再利用＋相槌フレーム排出 / 8分再接続時の履歴圧縮 / 4段フォールバック）
+             を独立モジュールとして提供する。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+import uuid
+from typing import Any, AsyncIterator
+
+import websockets
+
+GEMINI_WS_BASE = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+VIRTUAL_REPLY_TOOL = "emit_text_response"
+VIRTUAL_THINK_TOOL = "think"
+MAX_THINK_STEPS_PER_TURN = 2  # 1ターン内で think を連続許可する上限（無限ループ防止）
+MAX_TOOL_DESC_CHARS = 180
+MAX_PARAM_DESC_CHARS = 100
+MAX_RECONNECT_TURNS = 16
+MAX_OLD_PART_CHARS = 300
+
+VIRTUAL_REPLY_INSTRUCTION = (
+    "[CRITICAL OUTPUT RULE] 複雑な依頼やツール選択では、実ツールを呼ぶ前にまず "
+    f"{VIRTUAL_THINK_TOOL} ツールで短く計画を整理してから必要な実ツールを呼び出すこと。"
+    f"ユーザーへ最終テキスト回答を返す時は、絶対に音声で読み上げず、必ず先頭の {VIRTUAL_REPLY_TOOL} ツールを呼び出して "
+    "markdown 引数に回答全文（Markdown表・コードブロック・箇条書き等を省略せずそのまま）を出力すること。"
+)
+
+TPM_WAIT_NOTICE = (
+    "今、上位の Gemini モデルの利用上限（TPM）がいっぱいいっぱいになっているみたいです…！\n"
+    "1分ほど待つと自動で復活するので、少しおいてからもう一度話しかけてくださいね。"
+)
+_QUOTA_ERR_KEYWORDS = (
+    "429", "quota", "exhausted", "rate", "limit",
+    "1011", "1008", "overloaded", "unavailable", "too many",
+)
+_THINK_TAG_RE = re.compile(r"<think>(.*?)</think>\s*", re.DOTALL | re.IGNORECASE)
+
+
+def _trim_desc(text: str, limit: int) -> str:
+    cleaned = " ".join(text.split()).strip()
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+
+
+def _sanitize_schema(schema: Any) -> dict[str, Any]:
+    if not isinstance(schema, dict):
+        return {"type": "OBJECT", "properties": {}}
+    raw_type = schema.get("type", "object")
+    if isinstance(raw_type, list):
+        non_null = [t for t in raw_type if t != "null"]
+        raw_type = non_null[0] if non_null else "string"
+    type_map = {
+        "object": "OBJECT", "string": "STRING", "integer": "INTEGER",
+        "number": "NUMBER", "boolean": "BOOLEAN", "array": "ARRAY",
+    }
+    out: dict[str, Any] = {"type": type_map.get(str(raw_type).lower(), "STRING")}
+    if isinstance(schema.get("description"), str):
+        out["description"] = _trim_desc(schema["description"], MAX_PARAM_DESC_CHARS)
+    if isinstance(schema.get("enum"), list) and out["type"] == "STRING":
+        out["enum"] = [str(x) for x in schema["enum"]]
+    if out["type"] == "ARRAY":
+        out["items"] = _sanitize_schema(schema.get("items", {"type": "string"}))
+    if out["type"] == "OBJECT":
+        props = schema.get("properties")
+        out["properties"] = {k: _sanitize_schema(v) for k, v in props.items()} if isinstance(props, dict) else {}
+        if isinstance(schema.get("required"), list):
+            out["required"] = [r for r in schema["required"] if isinstance(r, str) and r in out["properties"]]
+    return out
+
+
+def _convert_tools(
+    openai_tools: list[dict[str, Any]] | None,
+    non_blocking: bool = False,
+    enable_think_tool: bool = True,
+) -> list[dict[str, Any]]:
+    decls: list[dict[str, Any]] = []
+    for tool in openai_tools or []:
+        if tool.get("type") != "function":
+            continue
+        fn = tool.get("function") or {}
+        name = fn.get("name")
+        if not name or name in (VIRTUAL_REPLY_TOOL, VIRTUAL_THINK_TOOL):
+            continue
+        decl: dict[str, Any] = {
+            "name": name,
+            "description": _trim_desc(str(fn.get("description") or ""), MAX_TOOL_DESC_CHARS),
+        }
+        if non_blocking:
+            decl["behavior"] = "NON_BLOCKING"
+        params = fn.get("parameters")
+        if isinstance(params, dict) and params.get("properties"):
+            decl["parameters"] = _sanitize_schema(params)
+        decls.append(decl)
+
+    think_decl: dict[str, Any] = {
+        "name": VIRTUAL_THINK_TOOL,
+        "description": "実ツール実行や最終回答の前に、計画・ツール選択・事実確認を整理するための非表示思考ツール。",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"note": {"type": "STRING", "description": "ユーザーには非表示の思考・計画メモ（日本語）"}},
+            "required": ["note"],
+        },
+    }
+    reply_decl: dict[str, Any] = {
+        "name": VIRTUAL_REPLY_TOOL,
+        "description": "ユーザーへの最終テキスト回答を出力する。音声で喋らず、回答全文をmarkdown引数で返す。",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"markdown": {"type": "STRING", "description": "完全な日本語Markdown回答"}},
+            "required": ["markdown"],
+        },
+    }
+    if non_blocking:
+        think_decl["behavior"] = "NON_BLOCKING"
+        reply_decl["behavior"] = "NON_BLOCKING"
+    if enable_think_tool:
+        decls.insert(0, think_decl)
+    decls.insert(0, reply_decl)
+    return [{"functionDeclarations": decls}]
+
+
+def _think_instruction(reasoning_effort: str | None) -> str:
+    val = str(reasoning_effort or "medium").strip().lower()
+    if val in ("none", "off", "0"):
+        return ""
+    if val in ("minimal", "low"):
+        return "markdown の先頭に <think>1〜2行の短い事実確認・前提整理</think> を書いてから最終回答を書くこと。"
+    if val in ("high", "xhigh", "max", "ultra"):
+        return (
+            "markdown の先頭に <think>前提整理・事実と推測の切り分け・ステップごとの論理検証・"
+            "反例や注意点の確認</think> を簡潔に箇条書きで書いてから、完全な最終回答を書くこと。"
+        )
+    return "markdown の先頭に <think>要点の前提整理と事実確認・構成メモ</think> を簡潔に書いてから最終回答を書くこと。"
+
+
+def _split_think_tag(text: str) -> tuple[str, str]:
+    thoughts: list[str] = []
+
+    def _collect(m: re.Match[str]) -> str:
+        t = m.group(1).strip()
+        if t:
+            thoughts.append(t)
+        return ""
+
+    cleaned = _THINK_TAG_RE.sub(_collect, text).strip()
+    return "\n\n".join(thoughts), cleaned
+
+
+def _build_thinking_config(model_name: str, reasoning_effort: str | None) -> dict[str, Any] | None:
+    # extended-thinking のみ公式 thinkingLevel=LOW を必須付与（gemini-4-live では音声フォールバック誘発のため付けない）
+    if "extended-thinking" in model_name.lower():
+        return {"thinkingLevel": "LOW"}
+    return None
+
+
+def _extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(it.get("text", "")) for it in content if isinstance(it, dict) and it.get("type") == "text"
+        )
+    return ""
+
+
+def _extract_parts(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"text": content}] if content else []
+    if isinstance(content, list):
+        parts: list[dict[str, Any]] = []
+        for it in content:
+            if not isinstance(it, dict):
+                continue
+            if it.get("type") == "text" and it.get("text"):
+                parts.append({"text": str(it["text"])})
+            elif it.get("type") == "image_url":
+                img_obj = it.get("image_url")
+                url = img_obj.get("url", "") if isinstance(img_obj, dict) else str(img_obj or "")
+                if url.startswith("data:") and ";base64," in url:
+                    header, b64 = url.split(";base64,", 1)
+                    parts.append({"inlineData": {"mimeType": header[5:] or "image/png", "data": b64}})
+        return parts
+    return []
+
+
+def _convert_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    sys_parts: list[str] = []
+    turns: list[dict[str, Any]] = []
+    id_to_name: dict[str, str] = {}
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "system":
+            t = _extract_text(msg.get("content"))
+            if t:
+                sys_parts.append(t)
+        elif role == "user":
+            turns.append({"role": "user", "parts": _extract_parts(msg.get("content")) or [{"text": " "}]})
+        elif role == "assistant":
+            parts: list[dict[str, Any]] = []
+            t = _extract_text(msg.get("content"))
+            if t:
+                parts.append({"text": t})
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                fn_name = fn.get("name", "")
+                tc_id = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}"
+                id_to_name[tc_id] = fn_name
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except Exception:
+                    parsed = {"raw": str(raw_args)}
+                parts.append({
+                    "functionCall": {
+                        "id": tc_id,
+                        "name": fn_name,
+                        "args": parsed if isinstance(parsed, dict) else {"value": parsed},
+                    }
+                })
+            if parts:
+                turns.append({"role": "model", "parts": parts})
+        elif role == "tool":
+            tc_id = msg.get("tool_call_id", "")
+            fn_name = msg.get("name") or id_to_name.get(tc_id, "tool")
+            turns.append({
+                "role": "user",
+                "parts": [{"functionResponse": {"id": tc_id, "name": fn_name, "response": {"result": _extract_text(msg.get("content"))}}}],
+            })
+    return "\n\n".join(sys_parts), turns
+
+
+def _compact_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(turns) > MAX_RECONNECT_TURNS:
+        sliced = turns[-MAX_RECONNECT_TURNS:]
+        start_idx = 0
+        for i, t in enumerate(sliced):
+            parts = t.get("parts") or []
+            if t.get("role") == "user" and parts and not all("functionResponse" in p for p in parts):
+                start_idx = i
+                break
+        turns = sliced[start_idx:]
+    if len(turns) <= 2:
+        return turns
+    cutoff = len(turns) - 2
+    out: list[dict[str, Any]] = []
+    for idx, t in enumerate(turns):
+        if idx >= cutoff:
+            out.append(t)
+            continue
+        new_parts: list[dict[str, Any]] = []
+        for p in t.get("parts") or []:
+            if not isinstance(p, dict):
+                continue
+            if "text" in p and isinstance(p["text"], str) and len(p["text"]) > MAX_OLD_PART_CHARS:
+                new_parts.append({"text": p["text"][:MAX_OLD_PART_CHARS] + "…(省略)"})
+            elif "functionResponse" in p and isinstance(p["functionResponse"], dict):
+                fr = dict(p["functionResponse"])
+                resp = dict(fr.get("response") or {})
+                if isinstance(resp.get("result"), str) and len(resp["result"]) > MAX_OLD_PART_CHARS:
+                    resp["result"] = resp["result"][:MAX_OLD_PART_CHARS] + "…(省略)"
+                fr["response"] = resp
+                new_parts.append({"functionResponse": fr})
+            else:
+                new_parts.append(p)
+        out.append({"role": t.get("role", "user"), "parts": new_parts or [{"text": " "}]})
+    return out
+
+
+class GeminiLiveBackend:
+    """WebSocket セッション再利用と多段フォールバックを管理する Gemini Live バックエンド。"""
+
+    def __init__(self, session_max_age_sec: int = 480, ws_timeout_sec: int = 90) -> None:
+        self._lock = asyncio.Lock()
+        self._ws: Any = None
+        self._created_at: float = 0.0
+        self._setup_hash: str = ""
+        self._sent_turn_count: int = 0
+        self._pending_virtual_calls: list[dict[str, str]] = []
+        self._session_max_age_sec = session_max_age_sec
+        self._ws_timeout_sec = ws_timeout_sec
+
+    async def close(self) -> None:
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+        self._ws = None
+        self._created_at = 0.0
+        self._setup_hash = ""
+        self._sent_turn_count = 0
+        self._pending_virtual_calls = []
+
+    def _is_alive(self) -> bool:
+        if self._ws is None:
+            return False
+        if (time.monotonic() - self._created_at) >= self._session_max_age_sec:
+            return False
+        state = getattr(self._ws, "state", None)
+        return getattr(state, "name", "") == "OPEN" if state is not None else not getattr(self._ws, "closed", True)
+
+    async def _ensure_connected(self, api_key: str, setup_cfg: dict[str, Any], total_turns: int) -> tuple[Any, bool]:
+        setup_hash = json.dumps(setup_cfg, sort_keys=True, ensure_ascii=False)
+        if self._is_alive() and setup_hash == self._setup_hash and total_turns > self._sent_turn_count:
+            return self._ws, False
+        await self.close()
+        ws = await websockets.connect(f"{GEMINI_WS_BASE}?key={api_key}", max_size=None, open_timeout=20)
+        await ws.send(json.dumps({"setup": setup_cfg}))
+        ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=20))
+        if "setupComplete" not in ack:
+            await ws.close()
+            raise RuntimeError(f"Gemini Live setup failed: {ack}")
+        self._ws = ws
+        self._created_at = time.monotonic()
+        self._setup_hash = setup_hash
+        self._sent_turn_count = 0
+        return ws, True
+
+    async def _run_single(
+        self,
+        api_key: str,
+        model_name: str,
+        messages: list[dict[str, Any]],
+        openai_tools: list[dict[str, Any]] | None,
+        reasoning_effort: str | None,
+        router_hint: str,
+        say_instruction: str,
+    ) -> AsyncIterator[dict[str, Any]]:
+        system_text, turns = _convert_messages(messages)
+        thinking_cfg = _build_thinking_config(model_name, reasoning_effort)
+        non_blocking = bool(thinking_cfg and "thinkingLevel" in thinking_cfg)
+        think_enabled = str(reasoning_effort or "medium").strip().lower() not in ("none", "off", "0")
+        tools_payload = _convert_tools(openai_tools, non_blocking=non_blocking, enable_think_tool=think_enabled)
+
+        gen_cfg: dict[str, Any] = {"responseModalities": ["AUDIO"]}
+        if thinking_cfg:
+            gen_cfg["thinkingConfig"] = thinking_cfg
+
+        think_guide = _think_instruction(reasoning_effort)
+        rule_parts = [VIRTUAL_REPLY_INSTRUCTION, think_guide, say_instruction]
+        active_rule = " ".join(p for p in rule_parts if p).strip()
+        full_system = f"{active_rule}\n\n{system_text}\n\n{active_rule}" if system_text else active_rule
+
+        model_path = model_name if model_name.startswith("models/") else f"models/{model_name}"
+        setup_cfg: dict[str, Any] = {
+            "model": model_path,
+            "generationConfig": gen_cfg,
+            "outputAudioTranscription": {},
+            "systemInstruction": {"parts": [{"text": full_system}]},
+            "tools": tools_payload,
+        }
+
+        if turns and turns[-1].get("role") == "user":
+            last_parts = turns[-1].get("parts") or []
+            reminder = f"(注: 追加の実ツールが不要なら音声で喋らず必ず {VIRTUAL_REPLY_TOOL} ツールで最終回答すること)"
+            if last_parts and all("functionResponse" in p for p in last_parts):
+                for p in last_parts:
+                    fr = dict(p["functionResponse"])
+                    resp_obj = dict(fr.get("response") or {})
+                    resp_obj["_output_rule"] = reminder
+                    fr["response"] = resp_obj
+                    p["functionResponse"] = fr
+            elif last_parts and "text" in last_parts[-1]:
+                suffix = f"\n{router_hint}\n{reminder}" if router_hint else f"\n{reminder}"
+                last_parts[-1] = {"text": last_parts[-1]["text"] + suffix}
+            else:
+                last_parts.append({"text": f"{router_hint}\n{reminder}" if router_hint else reminder})
+                turns[-1]["parts"] = last_parts
+
+        async with self._lock:
+            for attempt in range(2):
+                ws, reconnected = await self._ensure_connected(api_key, setup_cfg, len(turns))
+                delta_turns = _compact_turns(turns) if reconnected else turns[self._sent_turn_count :]
+                if (
+                    not reconnected
+                    and len(delta_turns) >= 2
+                    and delta_turns[0].get("role") == "model"
+                    and all("functionCall" in p or "text" in p for p in delta_turns[0].get("parts") or [])
+                ):
+                    delta_turns = delta_turns[1:]
+
+                if (
+                    not reconnected
+                    and delta_turns
+                    and all(
+                        t.get("role") == "user" and all("functionResponse" in p for p in t.get("parts") or [])
+                        for t in delta_turns
+                    )
+                ):
+                    payload: dict[str, Any] = {
+                        "toolResponse": {"functionResponses": [p["functionResponse"] for t in delta_turns for p in t.get("parts") or []]}
+                    }
+                else:
+                    payload = {"clientContent": {"turns": delta_turns, "turnComplete": True}}
+
+                received_output = False
+                received_final_output = False
+                awaiting_after_think = False
+                post_think_empty_completes = 0
+                think_steps = 0
+                try:
+                    if not reconnected:
+                        while True:
+                            try:
+                                await asyncio.wait_for(ws.recv(), timeout=0.05)
+                            except asyncio.TimeoutError:
+                                break
+                        if self._pending_virtual_calls:
+                            pending_resps = [
+                                {"id": it["id"], "name": it["name"], "response": {"ok": True, "_note": "delivered_do_not_reply"}}
+                                for it in self._pending_virtual_calls
+                            ]
+                            self._pending_virtual_calls = []
+                            await ws.send(json.dumps({"toolResponse": {"functionResponses": pending_resps}}))
+                            drain_deadline = time.monotonic() + 2.5
+                            while time.monotonic() < drain_deadline:
+                                remain = min(0.35, max(0.05, drain_deadline - time.monotonic()))
+                                try:
+                                    d_obj = json.loads(await asyncio.wait_for(ws.recv(), timeout=remain))
+                                    if (d_obj.get("serverContent") or {}).get("turnComplete"):
+                                        break
+                                except asyncio.TimeoutError:
+                                    break
+
+                    await ws.send(json.dumps(payload))
+                    self._sent_turn_count = len(turns)
+
+                    while True:
+                        recv_timeout = 3.0 if (awaiting_after_think and post_think_empty_completes > 0) else self._ws_timeout_sec
+                        try:
+                            data = json.loads(await asyncio.wait_for(ws.recv(), timeout=recv_timeout))
+                        except asyncio.TimeoutError:
+                            if awaiting_after_think and post_think_empty_completes > 0:
+                                yield {"type": "done"}
+                                return
+                            raise
+
+                        if "toolCall" in data:
+                            fcalls = data["toolCall"].get("functionCalls") or []
+                            if fcalls:
+                                think_calls = [fc for fc in fcalls if fc.get("name") == VIRTUAL_THINK_TOOL]
+                                real_calls = [fc for fc in fcalls if fc.get("name") not in (VIRTUAL_REPLY_TOOL, VIRTUAL_THINK_TOOL)]
+                                virtual_calls = [fc for fc in fcalls if fc.get("name") == VIRTUAL_REPLY_TOOL]
+
+                                if think_calls and not real_calls and not virtual_calls:
+                                    think_steps += 1
+                                    fn_resps = []
+                                    for fc in think_calls:
+                                        note = str((fc.get("args") or {}).get("note", "")).strip()
+                                        if note:
+                                            received_output = True
+                                            yield {"type": "reasoning", "text": note}
+                                        hint = (
+                                            f"思考上限に達しました。直ちに必要な実ツールまたは {VIRTUAL_REPLY_TOOL} を実行してください。"
+                                            if think_steps >= MAX_THINK_STEPS_PER_TURN
+                                            else f"思考完了。必要な実ツール、または音声で喋らず {VIRTUAL_REPLY_TOOL} を実行してください。"
+                                        )
+                                        fn_resps.append({
+                                            "id": fc.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                                            "name": VIRTUAL_THINK_TOOL,
+                                            "response": {"ok": True, "_next": hint},
+                                        })
+                                    awaiting_after_think = True
+                                    post_think_empty_completes = 0
+                                    while True:
+                                        try:
+                                            await asyncio.wait_for(ws.recv(), timeout=0.05)
+                                        except asyncio.TimeoutError:
+                                            break
+                                    await ws.send(json.dumps({"toolResponse": {"functionResponses": fn_resps}}))
+                                    continue
+
+                                if think_calls:
+                                    for fc in think_calls:
+                                        note = str((fc.get("args") or {}).get("note", "")).strip()
+                                        if note:
+                                            received_output = True
+                                            yield {"type": "reasoning", "text": note}
+
+                                if real_calls:
+                                    converted = [
+                                        {
+                                            "index": idx,
+                                            "id": fc.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                                            "type": "function",
+                                            "function": {
+                                                "name": fc.get("name", ""),
+                                                "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False),
+                                            },
+                                        }
+                                        for idx, fc in enumerate(real_calls)
+                                    ]
+                                    if think_calls:
+                                        await self.close()
+                                    yield {"type": "tool_calls", "tool_calls": converted}
+                                    return
+
+                                if virtual_calls:
+                                    combined = "\n".join(str((fc.get("args") or {}).get("markdown", "")) for fc in virtual_calls).strip()
+                                    reasoning_text, clean_text = _split_think_tag(combined)
+                                    self._pending_virtual_calls = [
+                                        {"id": fc.get("id") or f"call_{uuid.uuid4().hex[:12]}", "name": fc.get("name", VIRTUAL_REPLY_TOOL)}
+                                        for fc in (think_calls + virtual_calls)
+                                    ]
+                                    if reasoning_text:
+                                        yield {"type": "reasoning", "text": reasoning_text}
+                                    if clean_text:
+                                        yield {"type": "text", "text": clean_text}
+                                    yield {"type": "done"}
+                                    return
+
+                        sc = data.get("serverContent")
+                        if not sc:
+                            continue
+                        out_trans = sc.get("outputTranscription")
+                        if isinstance(out_trans, dict) and out_trans.get("text"):
+                            received_output = True
+                            received_final_output = True
+                            yield {"type": "text", "text": out_trans["text"]}
+                        model_turn = sc.get("modelTurn")
+                        if isinstance(model_turn, dict):
+                            for part in model_turn.get("parts") or []:
+                                if isinstance(part, dict) and part.get("text") and not part.get("thought"):
+                                    received_output = True
+                                    received_final_output = True
+                                    yield {"type": "text", "text": part["text"]}
+                        if sc.get("turnComplete"):
+                            if awaiting_after_think and not received_final_output:
+                                post_think_empty_completes += 1
+                                continue
+                            if received_final_output or reconnected:
+                                yield {"type": "done"}
+                                return
+                except Exception:
+                    await self.close()
+                    if attempt == 0 and not received_output:
+                        continue
+                    raise
+
+    async def run_turn(
+        self,
+        api_key: str,
+        primary_model: str,
+        fallback_models: list[str],
+        messages: list[dict[str, Any]],
+        openai_tools: list[dict[str, Any]] | None,
+        reasoning_effort: str | None = None,
+        router_hint: str = "",
+        say_instruction: str = "",
+    ) -> AsyncIterator[dict[str, Any]]:
+        candidates = [primary_model] + [m for m in fallback_models if m != primary_model]
+        last_exc: Exception | None = None
+        saw_quota = False
+        for idx, cand in enumerate(candidates):
+            yielded = False
+            try:
+                async for ev in self._run_single(
+                    api_key, cand, messages, openai_tools, reasoning_effort, router_hint, say_instruction
+                ):
+                    yielded = True
+                    yield ev
+                return
+            except Exception as exc:
+                last_exc = exc
+                if any(k in f"{type(exc).__name__}: {exc}".lower() for k in _QUOTA_ERR_KEYWORDS):
+                    saw_quota = True
+                if yielded:
+                    raise
+                if idx + 1 < len(candidates):
+                    print(f"[live-backend] fallback: {cand} failed ({exc}) -> {candidates[idx + 1]}", flush=True)
+                    continue
+                if saw_quota:
+                    yield {"type": "text", "text": TPM_WAIT_NOTICE}
+                    yield {"type": "done"}
+                    return
+                raise
+        if last_exc:
+            raise last_exc

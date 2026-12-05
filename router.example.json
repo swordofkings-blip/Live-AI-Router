@@ -1,0 +1,59 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8086,
+    "loopback_only": true,
+    "env_file": ""
+  },
+  "secure_tags": {
+    "enabled": true,
+    "mode": "one_way",
+    "tags_file": "tags.json",
+    "enable_builtin_patterns": true,
+    "show_replaced_badge": true
+  },
+  "secure_input_ui": {
+    "enabled": true
+  },
+  "local_pii_guard": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:8087/v1",
+    "model": "qwen3guard-4b",
+    "timeout_sec": 6.0,
+    "block_on_pii": true,
+    "strict_level": "balanced",
+    "fail_closed_on_unavailable": false
+  },
+  "decision_router": {
+    "enabled": true,
+    "model": "gemini-decision-1",
+    "timeout_sec": 2.5,
+    "default_backend": "live",
+    "routing_instructions": "このユーザー発話を最も適切に処理できるバックエンドを選んでください。",
+    "backend_criteria": {
+      "live": "通常の会話・ツール操作・記憶やスキル管理・素早い対話全般。"
+    }
+  },
+  "backends": {
+    "live": {
+      "type": "gemini_live",
+      "model": "gemini-4-live",
+      "fallback_models": [
+        "gemini-4-live",
+        "gemini-3.8-live",
+        "gemini-3.8-live-extended-thinking",
+        "gemini-3.1-flash-live-preview"
+      ],
+      "session_max_age_sec": 480,
+      "ws_timeout_sec": 90
+    }
+  },
+  "irodori_tts": {
+    "enabled": false,
+    "say_url": "http://127.0.0.1:18081/say",
+    "voice": "hermes",
+    "allowed_voices": ["hermes", "hana", "antigravity"],
+    "timeout_sec": 2.0,
+    "show_spoken_quote": true
+  }
+}

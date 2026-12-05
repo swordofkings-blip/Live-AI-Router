@@ -1,0 +1,452 @@
+"""
+@title Live AI Router (OpenAI互換 5段パイプラインゲートウェイ)
+@description
+  Stage 1: Python 機械的セキュアタグ化 (secure_tags.py / 案A: 完全片道)
+  Stage 2: ローカル OpenJev PII 最終ガード (local_pii_guard.py / 未マスク個人情報検知で送信中止)
+  Stage 3: Google Decisions API 交通整理ルーター (decision_router.py / router.yaml で設定変更可)
+  Stage 4: AI バックエンド実行 (live_backend.py / openai_backend.py)
+  Stage 5: Irodori-TTS (<say>) オン／オフ切替 (irodori_say.py)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+from typing import Any, AsyncIterator
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+import uvicorn
+
+from anthropic_backend import call_anthropic
+from api_key_store import get_api_key
+from decision_router import decide_route
+from gemini_image_backend import call_gemini_image
+from irodori_say import process_say_output, say_system_instruction
+from live_backend import GeminiLiveBackend
+from local_pii_guard import check_pii_locally
+from openai_backend import call_openai_compat
+from secure_input_web import create_secure_input_router
+from secure_tags import SecureTagger
+from settings_web import create_settings_router
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = Path(os.environ.get("SECURE_ROUTER_CONFIG", str(BASE_DIR / "router.json")))
+API_KEYS_PATH = BASE_DIR / "api_keys.json"
+GENERATED_DIR = BASE_DIR / "generated"
+
+app = FastAPI(title="Live AI Router (OpenAI-Compatible)")
+
+
+@app.middleware("http")
+async def _enforce_loopback_middleware(request: Request, call_next):
+    """server.loopback_only が有効な場合、127.0.0.1 / ::1 以外からの全アクセスを 403 で拒否する。"""
+    cfg = _load_config()
+    if bool((cfg.get("server") or {}).get("loopback_only", True)):
+        host = (request.client.host if request.client else "") or ""
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Access denied: loopback (127.0.0.1) only"},
+            )
+    return await call_next(request)
+
+
+def _get_tags_path() -> Path:
+    cfg = _load_config()
+    st_cfg = cfg.get("secure_tags") or {}
+    tags_rel = str(st_cfg.get("tags_file") or "tags.json")
+    return Path(tags_rel) if Path(tags_rel).is_absolute() else (BASE_DIR / tags_rel)
+
+
+def _is_secure_input_ui_enabled() -> bool:
+    cfg = _load_config()
+    return bool((cfg.get("secure_input_ui") or {}).get("enabled", True))
+
+
+_cfg_cache: dict[str, Any] = {}
+_cfg_mtime: float = 0.0
+_tagger: SecureTagger | None = None
+_live_backend: GeminiLiveBackend | None = None
+
+
+def _load_config() -> dict[str, Any]:
+    """router.json が未作成なら router.example.json から初期化し、更新時は自動で再読み込みする。"""
+    global _cfg_cache, _cfg_mtime, _tagger, _live_backend
+    if not CONFIG_PATH.is_file():
+        example = BASE_DIR / "router.example.json"
+        if example.is_file():
+            CONFIG_PATH.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+            print(f"[router] initialized {CONFIG_PATH} from {example.name}", flush=True)
+    mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.is_file() else 0.0
+    if _cfg_cache and mtime == _cfg_mtime:
+        return _cfg_cache
+    raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.is_file() else {}
+    _cfg_cache = raw if isinstance(raw, dict) else {}
+    _cfg_mtime = mtime
+
+    st_cfg = _cfg_cache.get("secure_tags") or {}
+    tags_rel = str(st_cfg.get("tags_file") or "tags.json")
+    tags_path = Path(tags_rel) if Path(tags_rel).is_absolute() else (BASE_DIR / tags_rel)
+    _tagger = SecureTagger(
+        tags_path=tags_path,
+        mode=str(st_cfg.get("mode") or "one_way"),
+        enable_builtin_patterns=bool(st_cfg.get("enable_builtin_patterns", True)),
+    )
+
+    if _live_backend is None:
+        live_cfg = ((_cfg_cache.get("backends") or {}).get("live") or {})
+        _live_backend = GeminiLiveBackend(
+            session_max_age_sec=int(live_cfg.get("session_max_age_sec") or 480),
+            ws_timeout_sec=int(live_cfg.get("ws_timeout_sec") or 90),
+        )
+    return _cfg_cache
+
+
+def _load_env_var(cfg: dict[str, Any], names: tuple[str, ...]) -> str:
+    """環境変数または router.json 指定の .env からキーを読み込む。"""
+    for k in names:
+        val = os.environ.get(k, "").strip()
+        if val:
+            return val
+    env_file = str((cfg.get("server") or {}).get("env_file") or "")
+    p = Path(env_file) if env_file else (BASE_DIR / ".env")
+    if p.is_file():
+        for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() in names:
+                cleaned = v.strip().strip('"').strip("'")
+                if cleaned:
+                    return cleaned
+    return ""
+
+
+def _load_google_env_key(cfg: dict[str, Any]) -> str:
+    return _load_env_var(cfg, ("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+
+
+def _load_google_api_key(cfg: dict[str, Any]) -> str:
+    """暗号化保管庫 ("google") を優先し、無ければ環境変数 / .env から Google API キーを取得する。"""
+    stored = get_api_key(API_KEYS_PATH, "google")
+    if stored:
+        return stored
+    return _load_google_env_key(cfg)
+
+
+def _resolve_backend_api_key(cfg: dict[str, Any], backend_name: str, backend_cfg: dict[str, Any]) -> str:
+    """バックエンド別の API キーを暗号化保管庫 → 環境変数/.env の順で安全に解決する。"""
+    stored = get_api_key(API_KEYS_PATH, backend_name)
+    if stored:
+        return stored
+    btype = str(backend_cfg.get("type") or "")
+    if btype in ("gemini_live", "gemini_image"):
+        return _load_google_api_key(cfg)
+    key_env = str(backend_cfg.get("api_key_env") or "").strip()
+    if key_env:
+        return _load_env_var(cfg, (key_env,))
+    return ""
+
+
+app.include_router(create_secure_input_router(_get_tags_path, is_enabled=_is_secure_input_ui_enabled))
+app.include_router(
+    create_settings_router(
+        lambda: CONFIG_PATH,
+        _load_config,
+        lambda: API_KEYS_PATH,
+        has_google_env_key=lambda c: bool(_load_google_env_key(c)),
+    )
+)
+
+
+def _inject_hint_into_messages(messages: list[dict[str, Any]], hint: str, say_inst: str) -> list[dict[str, Any]]:
+    """OpenAI 互換バックエンド向けに Router ヒントと <say> 指示を非破壊で差し込む。"""
+    cloned = [dict(m) for m in messages]
+    if say_inst:
+        if cloned and cloned[0].get("role") == "system" and isinstance(cloned[0].get("content"), str):
+            cloned[0]["content"] = f"{say_inst}\n\n{cloned[0]['content']}"
+        else:
+            cloned.insert(0, {"role": "system", "content": say_inst})
+    if hint and cloned and cloned[-1].get("role") == "user":
+        c = cloned[-1].get("content")
+        if isinstance(c, str):
+            cloned[-1]["content"] = f"{c}\n{hint}"
+    return cloned
+
+
+def _build_sse_chunk(
+    cid: str,
+    created: int,
+    model: str,
+    *,
+    content: str | None = None,
+    reasoning: str | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+    finish_reason: str | None = None,
+) -> str:
+    delta: dict[str, Any] = {}
+    if reasoning:
+        delta["reasoning_content"] = reasoning
+    if content:
+        delta["content"] = content
+    if tool_calls:
+        delta["tool_calls"] = tool_calls
+    obj = {
+        "id": cid,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def _make_response(
+    *,
+    stream: bool,
+    model: str,
+    content: str = "",
+    reasoning: str = "",
+    tool_calls: list[dict[str, Any]] | None = None,
+    finish_reason: str = "stop",
+):
+    cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+    created = int(time.time())
+    if stream:
+        async def _gen() -> AsyncIterator[str]:
+            if reasoning:
+                yield _build_sse_chunk(cid, created, model, reasoning=reasoning)
+            if tool_calls:
+                yield _build_sse_chunk(cid, created, model, tool_calls=tool_calls)
+                yield _build_sse_chunk(cid, created, model, finish_reason="tool_calls")
+            else:
+                if content:
+                    yield _build_sse_chunk(cid, created, model, content=content)
+                yield _build_sse_chunk(cid, created, model, finish_reason=finish_reason)
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    msg: dict[str, Any] = {"role": "assistant", "content": content or None}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+        finish_reason = "tool_calls"
+    return JSONResponse({
+        "id": cid,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    })
+
+
+@app.get("/")
+async def root_redirect():
+    """初回アクセス時は設定画面へ誘導する。"""
+    return RedirectResponse(url="/settings", status_code=302)
+
+
+@app.get("/health")
+async def health():
+    cfg = _load_config()
+    backends = list((cfg.get("backends") or {}).keys())
+    return {
+        "status": "ok",
+        "secure_tags": bool((cfg.get("secure_tags") or {}).get("enabled", True)),
+        "secure_tags_mode": (cfg.get("secure_tags") or {}).get("mode", "one_way"),
+        "local_pii_guard": bool((cfg.get("local_pii_guard") or {}).get("enabled", True)),
+        "decision_router": bool((cfg.get("decision_router") or {}).get("enabled", True)),
+        "backends": backends,
+        "irodori_tts": bool((cfg.get("irodori_tts") or {}).get("enabled", False)),
+        "has_google_api_key": bool(_load_google_api_key(cfg)),
+    }
+
+
+@app.get("/v1/models")
+async def list_models():
+    cfg = _load_config()
+    backends = cfg.get("backends") or {}
+    now = int(time.time())
+    data = [{"id": "auto", "object": "model", "created": now, "owned_by": "live-ai-router"}]
+    for bname in backends:
+        data.append({"id": bname, "object": "model", "created": now, "owned_by": "live-ai-router"})
+    return {"object": "list", "data": data}
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    cfg = _load_config()
+    body = await request.json()
+    raw_messages = body.get("messages") or []
+    tools = body.get("tools")
+    stream = bool(body.get("stream", False))
+    req_model = str(body.get("model") or "auto").strip()
+    reasoning_effort = body.get("reasoning_effort") or (body.get("reasoning") or {}).get("effort")
+
+    # ------------------------------------------------------------------
+    # Stage 1: Python 機械的セキュアタグ化
+    # ------------------------------------------------------------------
+    st_cfg = cfg.get("secure_tags") or {}
+    current_turn_tags: list[str] = []
+    if st_cfg.get("enabled", True) and _tagger is not None:
+        # バッジ表示用: 直近ユーザー発話で発動したタグのみ記録（過去ターンの再マスクで毎回出ないようにする）
+        if raw_messages and raw_messages[-1].get("role") == "user":
+            _, current_turn_tags = _tagger.tag_messages([raw_messages[-1]])
+        tagged_messages, applied_tags = _tagger.tag_messages(raw_messages)
+        if applied_tags:
+            print(f"[secure-tags] applied={applied_tags}", flush=True)
+    else:
+        tagged_messages = raw_messages
+
+    # ------------------------------------------------------------------
+    # Stage 2: ローカル OpenJev PII 最終ガード（未マスク個人情報検知で送信中止）
+    # ------------------------------------------------------------------
+    pii_res = await check_pii_locally(tagged_messages, cfg.get("local_pii_guard") or {})
+    if pii_res.blocked:
+        tts_cfg = cfg.get("irodori_tts") or {}
+        blocked_text = process_say_output(
+            f"{pii_res.reason_ja}\n\n<say>個人情報が含まれていたので、送信しませんでした。</say>",
+            tts_cfg,
+        )
+        return _make_response(stream=stream, model="local-pii-guard", content=blocked_text)
+
+    # ------------------------------------------------------------------
+    # Stage 3: Google Decisions API 交通整理ルーター（フェイルオープン）
+    # ------------------------------------------------------------------
+    backends_cfg = cfg.get("backends") or {}
+    available_backends = list(backends_cfg.keys())
+    if not available_backends:
+        raise HTTPException(status_code=500, detail="router.yaml に backends が定義されていません。")
+
+    google_key = _load_google_api_key(cfg)
+    router_cfg = cfg.get("decision_router") or {}
+    default_backend = str(router_cfg.get("default_backend") or available_backends[0])
+    if default_backend not in backends_cfg:
+        default_backend = available_backends[0]
+
+    # クライアントが明示的にバックエンド名を指定した場合は尊重、auto / 未一致時は Decisions API 判定
+    explicit_backend = req_model if req_model in backends_cfg else ""
+    decision = await decide_route(google_key, tagged_messages, router_cfg, available_backends)
+    chosen_name = explicit_backend or (decision.target_backend if decision else default_backend)
+    router_hint = decision.hint_line if decision else ""
+
+    backend_cfg = backends_cfg[chosen_name]
+    backend_type = str(backend_cfg.get("type") or "gemini_live")
+    tts_cfg = cfg.get("irodori_tts") or {}
+    say_inst = say_system_instruction(tts_cfg)
+
+    # ------------------------------------------------------------------
+    # Stage 4: 選択されたバックエンドの実行
+    # ------------------------------------------------------------------
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    out_tool_calls: list[dict[str, Any]] = []
+    finish_reason = "stop"
+    served_model = str(backend_cfg.get("model") or chosen_name)
+
+    if backend_type == "gemini_live":
+        live_key = _resolve_backend_api_key(cfg, chosen_name, backend_cfg)
+        if not live_key:
+            raise HTTPException(status_code=500, detail="Google API キーが未設定です。")
+        assert _live_backend is not None
+        primary_model = str(backend_cfg.get("model") or "gemini-4-live")
+        fallback_models = list(backend_cfg.get("fallback_models") or [primary_model])
+        try:
+            async for ev in _live_backend.run_turn(
+                api_key=live_key,
+                primary_model=primary_model,
+                fallback_models=fallback_models,
+                messages=tagged_messages,
+                openai_tools=tools,
+                reasoning_effort=reasoning_effort,
+                router_hint=router_hint,
+                say_instruction=say_inst,
+            ):
+                etype = ev.get("type")
+                if etype == "reasoning":
+                    reasoning_parts.append(str(ev.get("text") or ""))
+                elif etype == "text":
+                    content_parts.append(str(ev.get("text") or ""))
+                elif etype == "tool_calls":
+                    out_tool_calls = ev.get("tool_calls") or []
+                    finish_reason = "tool_calls"
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Gemini Live backend error: {exc}") from exc
+    elif backend_type in ("openai_compat", "openai_compatible"):
+        try:
+            fwd_msgs = _inject_hint_into_messages(tagged_messages, router_hint, say_inst)
+            resolved_key = _resolve_backend_api_key(cfg, chosen_name, backend_cfg)
+            res = await call_openai_compat(
+                backend_cfg, fwd_msgs, tools, reasoning_effort, resolved_api_key=resolved_key
+            )
+            if res["content"]:
+                content_parts.append(res["content"])
+            if res["reasoning"]:
+                reasoning_parts.append(res["reasoning"])
+            out_tool_calls = res["tool_calls"]
+            finish_reason = res["finish_reason"]
+            served_model = res["model"]
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"OpenAI-compat backend ({chosen_name}) error: {exc}") from exc
+    elif backend_type == "anthropic":
+        try:
+            fwd_msgs = _inject_hint_into_messages(tagged_messages, router_hint, say_inst)
+            anth_key = _resolve_backend_api_key(cfg, chosen_name, backend_cfg)
+            res = await call_anthropic(backend_cfg, fwd_msgs, tools, resolved_api_key=anth_key)
+            if res["content"]:
+                content_parts.append(res["content"])
+            if res["reasoning"]:
+                reasoning_parts.append(res["reasoning"])
+            out_tool_calls = res["tool_calls"]
+            finish_reason = res["finish_reason"]
+            served_model = res["model"]
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Anthropic backend ({chosen_name}) error: {exc}") from exc
+    elif backend_type == "gemini_image":
+        try:
+            img_key = _resolve_backend_api_key(cfg, chosen_name, backend_cfg)
+            res = await call_gemini_image(img_key, backend_cfg, tagged_messages, GENERATED_DIR)
+            if res["content"]:
+                content_parts.append(res["content"])
+            served_model = res["model"]
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Gemini Image backend ({chosen_name}) error: {exc}") from exc
+    else:
+        raise HTTPException(status_code=500, detail=f"Unsupported backend type: {backend_type}")
+
+    # ------------------------------------------------------------------
+    # Stage 5: Irodori-TTS (<say>) 処理（オン／オフ切替）＋保護バッジ付与
+    # ------------------------------------------------------------------
+    final_content = "".join(content_parts).strip()
+    final_reasoning = "\n\n".join(p for p in reasoning_parts if p).strip()
+    if final_content and not out_tool_calls:
+        final_content = process_say_output(final_content, tts_cfg)
+        if current_turn_tags and st_cfg.get("show_replaced_badge", True):
+            tags_str = "・".join(current_turn_tags)
+            badge = f"> 🛡️ {tags_str}が含まれていたので置き換えておきました"
+            final_content = f"{final_content}\n\n{badge}"
+
+    return _make_response(
+        stream=stream,
+        model=served_model,
+        content=final_content,
+        reasoning=final_reasoning,
+        tool_calls=out_tool_calls or None,
+        finish_reason=finish_reason,
+    )
+
+
+if __name__ == "__main__":
+    cfg = _load_config()
+    srv = cfg.get("server") or {}
+    host = str(os.environ.get("SECURE_ROUTER_HOST") or srv.get("host") or "127.0.0.1")
+    port = int(os.environ.get("SECURE_ROUTER_PORT") or srv.get("port") or 8086)
+    uvicorn.run(app, host=host, port=port, log_level="info")
