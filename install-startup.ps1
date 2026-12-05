@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Live AI Router (および任意で Stage 2 PII Guard) を Windows ログオン時自動起動へ登録・解除する。
 .EXAMPLE

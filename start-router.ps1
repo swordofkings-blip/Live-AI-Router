@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Live AI Router (OpenAI互換 5段ゲートウェイ) を起動する (既定ポート: 8086)
   優先順位: -Python 引数 -> 環境変数 SECURE_ROUTER_PYTHON -> ローカル .venv -> 親フォルダの Hermes venv -> PATH 上の python
