@@ -130,7 +130,7 @@ Leave them OFF in `/settings` if you don't need them.
 
 ---
 
-## Recommended Companion Plugin: `hermes-rag-for-gemini` (for Hermes Agent)
+## Recommended Companion Plugin: [`hermes-rag-for-gemini`](https://github.com/swordofkings-blip/hermes-rag-for-gemini) (for Hermes Agent)
 
-If you already use a Google API key with Live AI Router, pairing it with the companion Hermes Agent plugin **`hermes-rag-for-gemini`** (unlimited long-term RAG memory powered by Gemini Embedding 2 & 1 + Decisions API noise filter & parallel reranker) is recommended.  
+If you already use a Google API key with Live AI Router, pairing it with the companion Hermes Agent plugin **[`hermes-rag-for-gemini`](https://github.com/swordofkings-blip/hermes-rag-for-gemini)** (unlimited long-term RAG memory powered by Gemini Embedding 2 & 1 + Decisions API noise filter & parallel reranker) is recommended.  
 *Note: If you already use another long-term memory / RAG plugin (such as MemT or Mem0), avoid running both at the same time to prevent duplicate context injection or conflicting memory writes.*
