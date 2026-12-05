@@ -62,7 +62,7 @@ python server.py
 - **Name / Provider ID**: `live-ai-router`
 - **Endpoint URL**: `http://127.0.0.1:8086/v1`
 - **API Mode**: `Chat Completions`（または `Auto-detect`）
-- **Default Model**: `auto`（`Discover models` を ON にすると `/v1/models` から自動取得されます）
+- **Default Model**: `auto`（`Discover models` を ON にすると `/v1/models` から自動取得されます。`auto`＝Stage 3 で自動振り分け・推奨／`live` 等のバックエンド ID＝そのバックエンドに固定）
 - **API Key**: 任意のダミー文字列（例: `local-not-needed`）
 
 **Hermes CLI** の場合は `config.yaml` に以下を追記します（その他の OpenAI 互換クライアントも上記 URL / Model / ダミー API Key で接続できます）：

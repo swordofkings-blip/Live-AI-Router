@@ -62,7 +62,7 @@ To add it manually in **Hermes Desktop**, open **Settings → Providers → Cust
 - **Name / Provider ID**: `live-ai-router`
 - **Endpoint URL**: `http://127.0.0.1:8086/v1`
 - **API Mode**: `Chat Completions` (or `Auto-detect`)
-- **Default Model**: `auto` (keep **Discover models** checked to auto-fetch from `/v1/models`)
+- **Default Model**: `auto` (keep **Discover models** checked to auto-fetch from `/v1/models`; `auto` = Stage 3 automatic routing [recommended], specific backend IDs like `live` = pin to that backend)
 - **API Key**: any dummy string (e.g. `local-not-needed`)
 
 For **Hermes CLI**, add to `config.yaml` (other OpenAI-compatible clients use the same Endpoint URL, Model, and dummy API Key):
