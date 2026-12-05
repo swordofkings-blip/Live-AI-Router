@@ -142,3 +142,7 @@ model:
 
 Google API キーを使う場合は、別リポジトリの Hermes Agent プラグイン **[`hermes-rag-for-gemini`](https://github.com/swordofkings-blip/hermes-rag-for-gemini)**（Gemini Embedding 2 & 1 ＋ Decisions API による価値判定・並列リランカー付き長期記憶 RAG）との併用をおすすめします。Live AI Router と同じ Google API キーで長期記憶まで一気通貫で強化できます。  
 ※ すでに他の長期記憶・RAG システム（MemT / Mem0 等）を導入している場合は、記憶の重複注入や競合を防ぐため併用せずどちらか一方を選んでください。
+
+---
+
+*※ 本プロジェクトは独立したオープンソースソフトウェアであり、Google LLC をはじめとする各社・各プロジェクトの公式製品ではなく、提携・推奨・支援を受けたものではありません。*
