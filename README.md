@@ -17,7 +17,8 @@ Start the server and open `http://127.0.0.1:8086` to manage encrypted API keys, 
 2. **Stage 2 — Local PII Final Guard (`local_pii_guard.py`)**
    - Runs a local guard model (e.g., `Qwen3Guard-Gen-4B` on `:8087`) to catch unmasked raw PII that slipped past Stage 1 and abort cloud transmission (`balanced` / `strict` modes).
 3. **Stage 3 — Google Decisions API Traffic Router (`decision_router.py`)**
-   - Uses `gemini-decision-1` to route each turn to the best backend based on natural-language criteria (`backend_criteria`), failing open to the default backend on error/timeout.
+   - Uses `gemini-decision-1` to route each turn to the best backend based on natural-language criteria (`backend_criteria`), failing open on router errors and automatically falling back to the default backend if a routed backend becomes unreachable.
+   - Includes active health probing via `GET /health?probe=1` and a live status bar at the top of `/settings`.
 4. **Stage 4 — Multi-Model Backends**
    - `gemini_live` (`live_backend.py`): Gemini Live API over persistent WebSocket with multi-tier fallback and session compaction (automatically sets `thinkingLevel: "LOW"` when the model name contains `extended-thinking`).
    - `openai_compat` (`openai_backend.py`): OpenAI, DeepSeek, OpenRouter, Ollama, LM Studio, llama.cpp, etc.

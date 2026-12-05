@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+import httpx
 import uvicorn
 
 from anthropic_backend import call_anthropic
@@ -283,20 +285,76 @@ async def root_redirect():
     return RedirectResponse(url="/settings", status_code=302)
 
 
+async def _probe_http_urls(urls: list[str], timeout_sec: float = 1.2) -> dict[str, Any]:
+    """指定 URL 候補へ軽量 GET を送り、稼働可否と応答時間(ms)を返す。"""
+    t0 = time.perf_counter()
+    last_err = ""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec)) as client:
+        for url in urls:
+            try:
+                resp = await client.get(url)
+                if resp.status_code < 500:
+                    return {
+                        "reachable": True,
+                        "status_code": resp.status_code,
+                        "latency_ms": int((time.perf_counter() - t0) * 1000),
+                    }
+                last_err = f"HTTP {resp.status_code}"
+            except Exception as exc:
+                last_err = type(exc).__name__
+    return {
+        "reachable": False,
+        "latency_ms": int((time.perf_counter() - t0) * 1000),
+        "error": last_err or "unreachable",
+    }
+
+
 @app.get("/health")
-async def health():
+async def health(probe: bool = False):
     cfg = _load_config()
     backends = list((cfg.get("backends") or {}).keys())
-    return {
+    pii_cfg = cfg.get("local_pii_guard") or {}
+    tts_cfg = cfg.get("irodori_tts") or {}
+    pii_enabled = bool(pii_cfg.get("enabled", True))
+    tts_enabled = bool(tts_cfg.get("enabled", False))
+
+    payload: dict[str, Any] = {
         "status": "ok",
         "secure_tags": bool((cfg.get("secure_tags") or {}).get("enabled", True)),
         "secure_tags_mode": (cfg.get("secure_tags") or {}).get("mode", "one_way"),
-        "local_pii_guard": bool((cfg.get("local_pii_guard") or {}).get("enabled", True)),
+        "local_pii_guard": pii_enabled,
         "decision_router": bool((cfg.get("decision_router") or {}).get("enabled", True)),
         "backends": backends,
-        "irodori_tts": bool((cfg.get("irodori_tts") or {}).get("enabled", False)),
+        "irodori_tts": tts_enabled,
         "has_google_api_key": bool(_load_google_api_key(cfg)),
     }
+
+    if probe:
+        async def _probe_pii() -> dict[str, Any]:
+            if not pii_enabled:
+                return {"enabled": False, "reachable": False}
+            base = str(pii_cfg.get("base_url") or "http://127.0.0.1:8087/v1").rstrip("/")
+            root = base[:-3] if base.endswith("/v1") else base
+            res = await _probe_http_urls([f"{root}/health", f"{base}/models"])
+            res["enabled"] = True
+            return res
+
+        async def _probe_tts() -> dict[str, Any]:
+            if not tts_enabled:
+                return {"enabled": False, "reachable": False}
+            say_url = str(tts_cfg.get("say_url") or "http://127.0.0.1:18081/say").rstrip("/")
+            root = say_url[:-4] if say_url.endswith("/say") else say_url
+            res = await _probe_http_urls([f"{root}/health"])
+            res["enabled"] = True
+            return res
+
+        pii_probe, tts_probe = await asyncio.gather(_probe_pii(), _probe_tts())
+        payload["probes"] = {
+            "local_pii_guard": pii_probe,
+            "irodori_tts": tts_probe,
+        }
+
+    return payload
 
 
 @app.get("/v1/models")
@@ -308,6 +366,85 @@ async def list_models():
     for bname in backends:
         data.append({"id": bname, "object": "model", "created": now, "owned_by": "live-ai-router"})
     return {"object": "list", "data": data}
+
+
+async def _execute_backend(
+    cfg: dict[str, Any],
+    backend_name: str,
+    backend_cfg: dict[str, Any],
+    tagged_messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    reasoning_effort: str | None,
+    router_hint: str,
+    say_inst: str,
+) -> tuple[list[str], list[str], list[dict[str, Any]], str, str]:
+    """指定バックエンドを実行し (content_parts, reasoning_parts, tool_calls, finish_reason, served_model) を返す。"""
+    backend_type = str(backend_cfg.get("type") or "gemini_live")
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    out_tool_calls: list[dict[str, Any]] = []
+    finish_reason = "stop"
+    served_model = str(backend_cfg.get("model") or backend_name)
+
+    if backend_type == "gemini_live":
+        live_key = _resolve_backend_api_key(cfg, backend_name, backend_cfg)
+        if not live_key:
+            raise RuntimeError("Google API キーが未設定です。")
+        assert _live_backend is not None
+        primary_model = str(backend_cfg.get("model") or "gemini-4-live")
+        fallback_models = list(backend_cfg.get("fallback_models") or [primary_model])
+        async for ev in _live_backend.run_turn(
+            api_key=live_key,
+            primary_model=primary_model,
+            fallback_models=fallback_models,
+            messages=tagged_messages,
+            openai_tools=tools,
+            reasoning_effort=reasoning_effort,
+            router_hint=router_hint,
+            say_instruction=say_inst,
+        ):
+            etype = ev.get("type")
+            if etype == "reasoning":
+                reasoning_parts.append(str(ev.get("text") or ""))
+            elif etype == "text":
+                content_parts.append(str(ev.get("text") or ""))
+            elif etype == "tool_calls":
+                out_tool_calls = ev.get("tool_calls") or []
+                finish_reason = "tool_calls"
+    elif backend_type in ("openai_compat", "openai_compatible"):
+        fwd_msgs = _inject_hint_into_messages(tagged_messages, router_hint, say_inst)
+        resolved_key = _resolve_backend_api_key(cfg, backend_name, backend_cfg)
+        res = await call_openai_compat(
+            backend_cfg, fwd_msgs, tools, reasoning_effort, resolved_api_key=resolved_key
+        )
+        if res["content"]:
+            content_parts.append(res["content"])
+        if res["reasoning"]:
+            reasoning_parts.append(res["reasoning"])
+        out_tool_calls = res["tool_calls"]
+        finish_reason = res["finish_reason"]
+        served_model = res["model"]
+    elif backend_type == "anthropic":
+        fwd_msgs = _inject_hint_into_messages(tagged_messages, router_hint, say_inst)
+        anth_key = _resolve_backend_api_key(cfg, backend_name, backend_cfg)
+        res = await call_anthropic(backend_cfg, fwd_msgs, tools, resolved_api_key=anth_key)
+        if res["content"]:
+            content_parts.append(res["content"])
+        if res["reasoning"]:
+            reasoning_parts.append(res["reasoning"])
+        out_tool_calls = res["tool_calls"]
+        finish_reason = res["finish_reason"]
+        served_model = res["model"]
+    elif backend_type == "gemini_image":
+        img_key = _resolve_backend_api_key(cfg, backend_name, backend_cfg)
+        res = await call_gemini_image(img_key, backend_cfg, tagged_messages, GENERATED_DIR)
+        if res["content"]:
+            content_parts.append(res["content"])
+        served_model = res["model"]
+    else:
+        raise RuntimeError(f"Unsupported backend type: {backend_type}")
+
+    return content_parts, reasoning_parts, out_tool_calls, finish_reason, served_model
 
 
 @app.post("/v1/chat/completions")
@@ -374,83 +511,42 @@ async def chat_completions(request: Request):
     say_inst = "\n\n".join(say_parts)
 
     # ------------------------------------------------------------------
-    # Stage 4: 選択されたバックエンドの実行
+    # Stage 4: 選択されたバックエンドの実行（障害時は既定バックエンドへ自動フォールバック）
     # ------------------------------------------------------------------
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    out_tool_calls: list[dict[str, Any]] = []
-    finish_reason = "stop"
-    served_model = str(backend_cfg.get("model") or chosen_name)
-
-    if backend_type == "gemini_live":
-        live_key = _resolve_backend_api_key(cfg, chosen_name, backend_cfg)
-        if not live_key:
-            raise HTTPException(status_code=500, detail="Google API キーが未設定です。")
-        assert _live_backend is not None
-        primary_model = str(backend_cfg.get("model") or "gemini-4-live")
-        fallback_models = list(backend_cfg.get("fallback_models") or [primary_model])
+    fallback_notice = ""
+    try:
+        content_parts, reasoning_parts, out_tool_calls, finish_reason, served_model = await _execute_backend(
+            cfg, chosen_name, backend_cfg, tagged_messages, tools, reasoning_effort, router_hint, say_inst
+        )
+    except Exception as first_exc:
+        can_fallback = (
+            bool(router_cfg.get("fallback_to_default_on_error", True))
+            and chosen_name != default_backend
+            and default_backend in backends_cfg
+        )
+        if not can_fallback:
+            raise HTTPException(status_code=502, detail=f"Backend ({chosen_name}) error: {first_exc}") from first_exc
+        print(
+            f"[router] backend '{chosen_name}' failed ({first_exc}) -> falling back to '{default_backend}'",
+            flush=True,
+        )
         try:
-            async for ev in _live_backend.run_turn(
-                api_key=live_key,
-                primary_model=primary_model,
-                fallback_models=fallback_models,
-                messages=tagged_messages,
-                openai_tools=tools,
-                reasoning_effort=reasoning_effort,
-                router_hint=router_hint,
-                say_instruction=say_inst,
-            ):
-                etype = ev.get("type")
-                if etype == "reasoning":
-                    reasoning_parts.append(str(ev.get("text") or ""))
-                elif etype == "text":
-                    content_parts.append(str(ev.get("text") or ""))
-                elif etype == "tool_calls":
-                    out_tool_calls = ev.get("tool_calls") or []
-                    finish_reason = "tool_calls"
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Gemini Live backend error: {exc}") from exc
-    elif backend_type in ("openai_compat", "openai_compatible"):
-        try:
-            fwd_msgs = _inject_hint_into_messages(tagged_messages, router_hint, say_inst)
-            resolved_key = _resolve_backend_api_key(cfg, chosen_name, backend_cfg)
-            res = await call_openai_compat(
-                backend_cfg, fwd_msgs, tools, reasoning_effort, resolved_api_key=resolved_key
+            content_parts, reasoning_parts, out_tool_calls, finish_reason, served_model = await _execute_backend(
+                cfg,
+                default_backend,
+                backends_cfg[default_backend],
+                tagged_messages,
+                tools,
+                reasoning_effort,
+                router_hint,
+                say_inst,
             )
-            if res["content"]:
-                content_parts.append(res["content"])
-            if res["reasoning"]:
-                reasoning_parts.append(res["reasoning"])
-            out_tool_calls = res["tool_calls"]
-            finish_reason = res["finish_reason"]
-            served_model = res["model"]
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"OpenAI-compat backend ({chosen_name}) error: {exc}") from exc
-    elif backend_type == "anthropic":
-        try:
-            fwd_msgs = _inject_hint_into_messages(tagged_messages, router_hint, say_inst)
-            anth_key = _resolve_backend_api_key(cfg, chosen_name, backend_cfg)
-            res = await call_anthropic(backend_cfg, fwd_msgs, tools, resolved_api_key=anth_key)
-            if res["content"]:
-                content_parts.append(res["content"])
-            if res["reasoning"]:
-                reasoning_parts.append(res["reasoning"])
-            out_tool_calls = res["tool_calls"]
-            finish_reason = res["finish_reason"]
-            served_model = res["model"]
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Anthropic backend ({chosen_name}) error: {exc}") from exc
-    elif backend_type == "gemini_image":
-        try:
-            img_key = _resolve_backend_api_key(cfg, chosen_name, backend_cfg)
-            res = await call_gemini_image(img_key, backend_cfg, tagged_messages, GENERATED_DIR)
-            if res["content"]:
-                content_parts.append(res["content"])
-            served_model = res["model"]
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Gemini Image backend ({chosen_name}) error: {exc}") from exc
-    else:
-        raise HTTPException(status_code=500, detail=f"Unsupported backend type: {backend_type}")
+            fallback_notice = f"> ⚠️ `{chosen_name}` が応答しなかったため `{default_backend}` へ自動フォールバックしました"
+        except Exception as second_exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Backend ({chosen_name}) failed and fallback ({default_backend}) also failed: {second_exc}",
+            ) from second_exc
 
     # ------------------------------------------------------------------
     # Stage 4.5: 許可済みセキュアタグのツール引数ローカル展開（クラウドには実値を出さない）
@@ -471,6 +567,8 @@ async def chat_completions(request: Request):
             tags_str = "・".join(current_turn_tags)
             badge = f"> 🛡️ {tags_str}が含まれていたので置き換えておきました"
             final_content = f"{final_content}\n\n{badge}"
+        if fallback_notice:
+            final_content = f"{final_content}\n\n{fallback_notice}"
 
     return _make_response(
         stream=stream,

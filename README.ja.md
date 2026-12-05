@@ -17,7 +17,8 @@ OpenAI 互換（`/v1/chat/completions`）で動作する **5段プライバシ�
 2. **Stage 2: ローカル PII 最終ガード (`local_pii_guard.py`)**
    - `Qwen3Guard-Gen-4B` 等をローカル推論サーバー（`:8087`）で動かし、Stage 1 をすり抜けた生の個人情報を検知するとクラウド送信を中止します（厳格度 `balanced` / `strict` 切替可）。
 3. **Stage 3: Google Decisions API 交通整理ルーター (`decision_router.py`)**
-   - `gemini-decision-1` を使い、日本語の振り分け条件（`backend_criteria`）に従って発話ごとに最適なバックエンドを自動選択します（障害時は既定バックエンドへフェイルオープン）。
+   - `gemini-decision-1` を使い、日本語の振り分け条件（`backend_criteria`）に従って発話ごとに最適なバックエンドを自動選択します（判定エラー時はフェイルオープン、振り分け先バックエンド障害時は既定バックエンドへ自動フォールバック）。
+   - `GET /health?probe=1` および `/settings` 上部の稼働バーから、Stage 2・Stage 5 等のリアルタイム死活監視が可能です。
 4. **Stage 4: マルチモデルバックエンド**
    - `gemini_live` (`live_backend.py`)：Gemini Live API（WebSocket 再利用・多段フォールバック・自動再接続圧縮。モデル名に `extended-thinking` が含まれる場合のみ `thinkingLevel: "LOW"` を自動付与）
    - `openai_compat` (`openai_backend.py`)：OpenAI / DeepSeek / OpenRouter / Ollama / LM Studio / llama.cpp 等

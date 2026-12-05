@@ -129,6 +129,8 @@ def create_settings_router(
   .badge-ok { background:#064e3b; color:#6ee7b7; border:1px solid #10b981; }
   .badge-env { background:#1e3a8a; color:#93c5fd; border:1px solid #3b82f6; }
   .badge-none { background:#334155; color:#cbd5e1; }
+  .badge-err { background:#7f1d1d; color:#fecaca; border:1px solid #ef4444; }
+  .health-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:16px; padding:12px 14px; background:#1e293b; border:1px solid #334155; border-radius:10px; font-size:.84rem; }
   .backend-item { background:#0f172a; border:1px solid #334155; border-radius:10px; padding:14px; margin:12px 0; }
   .backend-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
   .backend-head strong { color:#f8fafc; font-size:.95rem; }
@@ -151,6 +153,15 @@ def create_settings_router(
 <div class="wrap">
   <h1>⚙️ Live AI Router 設定</h1>
   <p class="sub">保存すると <code>router.json</code> に書き込まれ、再起動なしで即座に反映されます。</p>
+
+  <div class="health-bar">
+    <span>稼働状況:</span>
+    <span id="hb_router" class="badge badge-ok">🟢 Router</span>
+    <span id="hb_key" class="badge badge-none">Google Key 確認中</span>
+    <span id="hb_pii" class="badge badge-none">Stage 2 確認中</span>
+    <span id="hb_tts" class="badge badge-none">Stage 5 確認中</span>
+    <button class="btn-sec" type="button" style="margin-left:auto;padding:4px 10px;font-size:.78rem;" onclick="refreshHealth()">🔄 死活再確認</button>
+  </div>
 
   <div class="card">
     <h2>🔑 暗号化 API キー保管庫（router.json と完全分離）</h2>
@@ -208,6 +219,7 @@ def create_settings_router(
   <div class="card">
     <h2>Stage 3 &amp; 4: 交通整理ルーター &amp; AI バックエンド</h2>
     <label class="toggle"><input id="dr_enabled" type="checkbox" /> Decisions API ルーターを有効にする（OFF 時は常にデフォルトバックエンドへ送信）</label>
+    <label class="toggle"><input id="dr_fallback" type="checkbox" /> 振り分け先バックエンドが障害・応答不能のとき、デフォルトバックエンドへ自動フォールバックする（推奨）</label>
     <div class="row">
       <div class="field">
         <label>デフォルトバックエンド</label>
@@ -483,6 +495,31 @@ async function deleteEncryptedKey(keyId) {
   await refreshKeyStatus();
 }
 
+async function refreshHealth() {
+  try {
+    const res = await fetch('/health?probe=1');
+    const h = await res.json();
+    const kEl = $('hb_key');
+    kEl.className = h.has_google_api_key ? 'badge badge-ok' : 'badge badge-err';
+    kEl.textContent = h.has_google_api_key ? '🟢 Google Key' : '🔴 Google Key 未登録';
+
+    const p = (h.probes || {}).local_pii_guard || {};
+    const pEl = $('hb_pii');
+    if (!p.enabled) { pEl.className = 'badge badge-none'; pEl.textContent = '⚪ Stage 2 (OFF)'; }
+    else if (p.reachable) { pEl.className = 'badge badge-ok'; pEl.textContent = `🟢 Stage 2 (${p.latency_ms}ms)`; }
+    else { pEl.className = 'badge badge-err'; pEl.textContent = '🔴 Stage 2 未起動'; }
+
+    const t = (h.probes || {}).irodori_tts || {};
+    const tEl = $('hb_tts');
+    if (!t.enabled) { tEl.className = 'badge badge-none'; tEl.textContent = '⚪ Stage 5 (OFF)'; }
+    else if (t.reachable) { tEl.className = 'badge badge-ok'; tEl.textContent = `🟢 Stage 5 (${t.latency_ms}ms)`; }
+    else { tEl.className = 'badge badge-err'; tEl.textContent = '🔴 Stage 5 未起動'; }
+  } catch (e) {
+    $('hb_router').className = 'badge badge-err';
+    $('hb_router').textContent = '🔴 Router 応答なし';
+  }
+}
+
 async function loadAll() {
   const [resCfg, resKeys] = await Promise.all([fetch('/internal/settings'), fetch('/internal/api-keys')]);
   currentCfg = await resCfg.json();
@@ -506,6 +543,7 @@ async function loadAll() {
 
   const dr = currentCfg.decision_router || {};
   $('dr_enabled').checked = dr.enabled !== false;
+  $('dr_fallback').checked = dr.fallback_to_default_on_error !== false;
   $('dr_inst').value = dr.routing_instructions || '';
 
   const criteriaMap = dr.backend_criteria || {};
@@ -537,6 +575,7 @@ async function loadAll() {
   $('tts_voice').value = tts.voice || 'hermes';
   $('tts_url').value = tts.say_url || 'http://127.0.0.1:18081/say';
   setStatus('現在の設定を読み込みました。', true);
+  refreshHealth();
 }
 
 $('btn_save').addEventListener('click', async () => {
@@ -586,6 +625,7 @@ $('btn_save').addEventListener('click', async () => {
   });
   next.decision_router = Object.assign({}, next.decision_router, {
     enabled: $('dr_enabled').checked,
+    fallback_to_default_on_error: $('dr_fallback').checked,
     default_backend: $('dr_default').value,
     routing_instructions: $('dr_inst').value.trim(),
     backend_criteria: newCriteria,
@@ -610,6 +650,7 @@ $('btn_save').addEventListener('click', async () => {
   }
   currentCfg = next;
   setStatus('✅ ' + data.message, true);
+  refreshHealth();
 });
 
 $('btn_reload').addEventListener('click', loadAll);

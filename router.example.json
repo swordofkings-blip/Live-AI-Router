@@ -27,6 +27,7 @@
   },
   "decision_router": {
     "enabled": true,
+    "fallback_to_default_on_error": true,
     "model": "gemini-decision-1",
     "timeout_sec": 2.5,
     "default_backend": "live",
