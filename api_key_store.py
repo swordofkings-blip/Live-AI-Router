@@ -88,7 +88,7 @@ def get_api_key(store_path: Path, key_id: str) -> str:
     if not scheme or not b64:
         return ""
     try:
-        return decrypt_secret(scheme, b64).strip()
+        return decrypt_secret(b64, scheme).strip()
     except Exception:
         return ""
 
