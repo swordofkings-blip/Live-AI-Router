@@ -10,7 +10,8 @@
     "mode": "one_way",
     "tags_file": "tags.json",
     "enable_builtin_patterns": true,
-    "show_replaced_badge": true
+    "show_replaced_badge": true,
+    "decrypt_in_tool_calls": true
   },
   "secure_input_ui": {
     "enabled": true

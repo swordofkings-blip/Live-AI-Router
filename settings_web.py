@@ -178,6 +178,7 @@ def create_settings_router(
     <label class="toggle"><input id="st_enabled" type="checkbox" /> セキュアタグ化を有効にする</label>
     <label class="toggle"><input id="st_builtin" type="checkbox" /> 組み込みルール（APIキー・パスワード・カード番号等）を有効にする</label>
     <label class="toggle"><input id="st_badge" type="checkbox" /> 置換時に「🛡️ 〜が含まれていたので置き換えておきました」を表示する</label>
+    <label class="toggle"><input id="st_tool_dec" type="checkbox" /> ツール実行直前に許可済みセキュアタグ（住所等）をローカル展開する（パスワード等は既定で非展開）</label>
     <label class="toggle"><input id="ui_enabled" type="checkbox" /> ワンタイム Web セキュア入力画面を有効にする</label>
     <button class="btn-sec" id="btn_open_tag" type="button" style="margin-top:8px;">🔒 新しいセキュアタグを登録する</button>
   </div>
@@ -494,6 +495,7 @@ async function loadAll() {
   $('st_enabled').checked = st.enabled !== false;
   $('st_builtin').checked = st.enable_builtin_patterns !== false;
   $('st_badge').checked = st.show_replaced_badge !== false;
+  $('st_tool_dec').checked = st.decrypt_in_tool_calls !== false;
   $('ui_enabled').checked = (currentCfg.secure_input_ui || {}).enabled !== false;
 
   const pii = currentCfg.local_pii_guard || {};
@@ -571,6 +573,7 @@ $('btn_save').addEventListener('click', async () => {
     enabled: $('st_enabled').checked,
     enable_builtin_patterns: $('st_builtin').checked,
     show_replaced_badge: $('st_badge').checked,
+    decrypt_in_tool_calls: $('st_tool_dec').checked,
   });
   next.secure_input_ui = Object.assign({}, next.secure_input_ui, {
     enabled: $('ui_enabled').checked,

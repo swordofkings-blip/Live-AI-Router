@@ -13,6 +13,7 @@ Start the server and open `http://127.0.0.1:8086` to manage encrypted API keys, 
 1. **Stage 1 — Mechanical Secure Tagging (`secure_tags.py`)**
    - Masks credit card numbers (Luhn-verified, half/full-width), passwords, secret question answers, API keys/tokens, and user-registered addresses/phone numbers (with variation normalization) into semantic tags such as `<パスワード>` or `<自宅の住所>`.
    - Stores registered secrets in `tags.json` using OS-native encryption (Windows DPAPI / macOS Keychain + Fernet / Linux Secret Service + Fernet), with a loopback-only one-time web form (`/secure-input`) so secrets never touch the AI or chat history.
+   - **Local tool-call expansion (address-only by default)**: Allowed tags (e.g. `<自宅の住所>`) are decrypted locally right before tool execution and automatically re-masked in tool results on the next turn — enabling weather/map lookups without exposing your real address to cloud models (passwords/secrets stay non-expandable by default).
 2. **Stage 2 — Local PII Final Guard (`local_pii_guard.py`)**
    - Runs a local guard model (e.g., `Qwen3Guard-Gen-4B` on `:8087`) to catch unmasked raw PII that slipped past Stage 1 and abort cloud transmission (`balanced` / `strict` modes).
 3. **Stage 3 — Google Decisions API Traffic Router (`decision_router.py`)**

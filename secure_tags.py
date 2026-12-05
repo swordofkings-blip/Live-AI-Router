@@ -247,6 +247,7 @@ class SecureTagger:
         self.vault = SecureTagVault(mode=mode)
         self._custom_entries: list[tuple[str, str]] = []
         self._custom_patterns: list[tuple[re.Pattern[str], str]] = []
+        self._decryptable_tags: dict[str, str] = {}
         self._tags_mtime: float = 0.0
         self._reload_custom_tags()
 
@@ -255,6 +256,7 @@ class SecureTagger:
         if not self.tags_path or not self.tags_path.is_file():
             self._custom_entries = []
             self._custom_patterns = []
+            self._decryptable_tags = {}
             return
         mtime = self.tags_path.stat().st_mtime
         if mtime == self._tags_mtime and (self._custom_entries or self._custom_patterns):
@@ -264,6 +266,7 @@ class SecureTagger:
             entries = data.get("entries") or []
             parsed: list[tuple[str, str]] = []
             pats: list[tuple[re.Pattern[str], str]] = []
+            decryptable: dict[str, str] = {}
             doc_scheme = str(data.get("encryption") or "")
             for item in entries:
                 if not isinstance(item, dict):
@@ -276,6 +279,11 @@ class SecureTagger:
                 etype = str(item.get("type") or "literal").strip().lower()
                 if lit and tag:
                     parsed.append((lit, tag))
+                    # ツール引数展開の許可フラグ（未指定時は address のみ既定許可、パスワード等は不許可）
+                    raw_allow = item.get("allow_tool_decrypt")
+                    allow_decrypt = bool(raw_allow) if isinstance(raw_allow, bool) else (etype == "address")
+                    if allow_decrypt:
+                        decryptable[tag] = lit
                     if etype == "address":
                         pat = _compile_address_pattern(lit)
                         if pat is not None:
@@ -290,10 +298,71 @@ class SecureTagger:
             parsed.sort(key=lambda x: len(x[0]), reverse=True)
             self._custom_entries = parsed
             self._custom_patterns = pats
+            self._decryptable_tags = decryptable
             self._tags_mtime = mtime
         except Exception:
             self._custom_entries = []
             self._custom_patterns = []
+            self._decryptable_tags = {}
+
+    def list_decryptable_tag_names(self) -> list[str]:
+        """ツール実行時に展開許可されているタグ名の一覧のみを返す（実値は絶対に返さない）。"""
+        self._reload_custom_tags()
+        return list(self._decryptable_tags.keys())
+
+    def decrypt_tool_calls(self, tool_calls: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+        """
+        @title ツール呼び出し引数内の許可済みセキュアタグをローカル実行直前に展開
+        @description allow_tool_decrypt が有効なタグのみ、JSON 構造を壊さず安全に置換する。
+        @param tool_calls OpenAI 互換の tool_calls 配列
+        @returns (展開済み tool_calls, 展開されたタグ名一覧)
+        """
+        self._reload_custom_tags()
+        if not tool_calls or not self._decryptable_tags:
+            return tool_calls, []
+
+        expanded: list[str] = []
+
+        def _replace_str(s: str) -> str:
+            out = s
+            for tag, plain in self._decryptable_tags.items():
+                if tag in out:
+                    out = out.replace(tag, plain)
+                    if tag not in expanded:
+                        expanded.append(tag)
+            return out
+
+        def _walk_json(obj: Any) -> Any:
+            if isinstance(obj, str):
+                return _replace_str(obj)
+            if isinstance(obj, list):
+                return [_walk_json(x) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _walk_json(v) for k, v in obj.items()}
+            return obj
+
+        out_calls: list[dict[str, Any]] = []
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                out_calls.append(tc)
+                continue
+            cloned = dict(tc)
+            fn = cloned.get("function")
+            if isinstance(fn, dict):
+                fn_copy = dict(fn)
+                raw_args = fn_copy.get("arguments")
+                if isinstance(raw_args, str) and raw_args:
+                    try:
+                        parsed_args = json.loads(raw_args)
+                        replaced_args = _walk_json(parsed_args)
+                        fn_copy["arguments"] = json.dumps(replaced_args, ensure_ascii=False)
+                    except Exception:
+                        fn_copy["arguments"] = _replace_str(raw_args)
+                elif isinstance(raw_args, dict):
+                    fn_copy["arguments"] = _walk_json(raw_args)
+                cloned["function"] = fn_copy
+            out_calls.append(cloned)
+        return out_calls, expanded
 
     def tag_text(self, text: str) -> TagResult:
         """

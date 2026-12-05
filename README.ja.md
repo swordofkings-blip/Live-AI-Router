@@ -13,6 +13,7 @@ OpenAI 互換（`/v1/chat/completions`）で動作する **5段プライバシ�
 1. **Stage 1: 機械的セキュアタグ化 (`secure_tags.py`)**
    - クレジットカード番号（Luhn 検証・全角/半角対応）・パスワード・秘密の質問の答え・APIキー/トークン・登録済み住所/電話番号（表記揺れ対応）を `<パスワード>` や `<自宅の住所>` 等のタグへ自動置換します。
    - 登録値は OS 暗号化（Windows DPAPI / macOS Keychain + Fernet / Linux Secret Service + Fernet）で `tags.json` に保存され、ワンタイム入力画面（`/secure-input`）経由で AI やチャット履歴に触れさせず登録できます。
+   - **ツール実行時のローカル展開（既定で住所のみ許可）**：許可したタグ（例: `<自宅の住所>`）はツール引数へ渡された直前だけローカルで実値へ展開され、返却されたツール結果は次ターン送信前に自動で再マスクされるため、クラウド AI に実住所を見せずに天気や地図検索ができます（パスワード等は既定で非展開）。
 2. **Stage 2: ローカル PII 最終ガード (`local_pii_guard.py`)**
    - `Qwen3Guard-Gen-4B` 等をローカル推論サーバー（`:8087`）で動かし、Stage 1 をすり抜けた生の個人情報を検知するとクラウド送信を中止します（厳格度 `balanced` / `strict` 切替可）。
 3. **Stage 3: Google Decisions API 交通整理ルーター (`decision_router.py`)**

@@ -181,6 +181,15 @@ def _local_ui_system_instruction(cfg: dict[str, Any]) -> str:
             f"「セキュアコンテナ出して」「住所・パスワード・電話番号を登録したい」と頼まれたら生の機密情報をチャット欄へ打たせず、"
             f"terminal ツールがあれば `python \"{open_secure_py}\"` を実行し、無ければ {base_url}/secure-input を案内すること。"
         )
+    st_cfg = cfg.get("secure_tags") or {}
+    if st_cfg.get("enabled", True) and st_cfg.get("decrypt_in_tool_calls", True) and _tagger is not None:
+        dec_tags = _tagger.list_decryptable_tag_names()
+        if dec_tags:
+            tags_csv = "・".join(dec_tags)
+            parts.append(
+                f"ツール展開可能な登録済みセキュアタグ: {tags_csv}（天気・地図・検索等のツール引数にタグ名のまま渡せば、"
+                f"ローカル実行直前に実値へ安全に展開されるため、ユーザーへ生の値を聞き直さずタグ名をそのまま使うこと）。"
+            )
     return " ".join(parts)
 
 
@@ -442,6 +451,14 @@ async def chat_completions(request: Request):
             raise HTTPException(status_code=502, detail=f"Gemini Image backend ({chosen_name}) error: {exc}") from exc
     else:
         raise HTTPException(status_code=500, detail=f"Unsupported backend type: {backend_type}")
+
+    # ------------------------------------------------------------------
+    # Stage 4.5: 許可済みセキュアタグのツール引数ローカル展開（クラウドには実値を出さない）
+    # ------------------------------------------------------------------
+    if out_tool_calls and st_cfg.get("enabled", True) and st_cfg.get("decrypt_in_tool_calls", True) and _tagger is not None:
+        out_tool_calls, expanded_tags = _tagger.decrypt_tool_calls(out_tool_calls)
+        if expanded_tags:
+            print(f"[secure-tags] decrypted_for_tool_calls={expanded_tags}", flush=True)
 
     # ------------------------------------------------------------------
     # Stage 5: Irodori-TTS (<say>) 処理（オン／オフ切替）＋保護バッジ付与

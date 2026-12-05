@@ -47,7 +47,13 @@ def _normalize_tag(raw: str) -> str:
     return t
 
 
-def _save_encrypted_tag(tags_path: Path, tag_name: str, entry_type: str, secret_value: str) -> str:
+def _save_encrypted_tag(
+    tags_path: Path,
+    tag_name: str,
+    entry_type: str,
+    secret_value: str,
+    allow_tool_decrypt: bool = False,
+) -> str:
     """tags.json へ OS 暗号化済みエントリを保存する（平文はディスクへ一切書かない）。"""
     scheme, protected_b64 = encrypt_secret(secret_value)
     tags_path.parent.mkdir(parents=True, exist_ok=True)
@@ -67,6 +73,7 @@ def _save_encrypted_tag(tags_path: Path, tag_name: str, entry_type: str, secret_
         "scheme": scheme,
         "protected_b64": protected_b64,
         "tag": tag_name,
+        "allow_tool_decrypt": bool(allow_tool_decrypt),
     })
     out_doc = {"encryption": current_scheme_name(), "entries": entries}
     tags_path.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -161,6 +168,7 @@ def create_secure_input_router(
         sel_lit = "selected" if meta["type"] == "literal" else ""
         input_type = "password" if meta["mask"] else "text"
         chk_mask = "checked" if meta["mask"] else ""
+        chk_tool_dec = "checked" if meta["type"] == "address" else ""
         scheme = html.escape(current_scheme_name())
 
         page = f"""<!doctype html>
@@ -206,13 +214,17 @@ def create_secure_input_router(
     <label>保護したい実値</label>
     <input id="val" type="{input_type}" name="value" placeholder="ここに入力（AIには非公開）" autocomplete="off" required autofocus />
     <label class="chk"><input id="mask" type="checkbox" {chk_mask} /> 入力文字を伏せ字（●）で隠す</label>
+    <label class="chk"><input id="allow_tool_decrypt" type="checkbox" {chk_tool_dec} /> ツール実行時のローカル展開を許可する（天気・地図検索など／パスワード等は OFF 推奨）</label>
     <button type="submit">暗号化してローカル登録</button>
   </form>
   <div id="msg" class="msg"></div>
 </div>
 <script>
 const valEl = document.getElementById('val');
+const typeEl = document.querySelector('select[name="type"]');
+const decEl = document.getElementById('allow_tool_decrypt');
 document.getElementById('mask').addEventListener('change', e => {{ valEl.type = e.target.checked ? 'password' : 'text'; }});
+typeEl.addEventListener('change', e => {{ decEl.checked = (e.target.value === 'address'); }});
 document.getElementById('f').addEventListener('submit', async e => {{
   e.preventDefault();
   const fd = new FormData(e.target);
@@ -223,7 +235,8 @@ document.getElementById('f').addEventListener('submit', async e => {{
       token: fd.get('token'),
       tag: fd.get('tag'),
       type: fd.get('type'),
-      value: fd.get('value')
+      value: fd.get('value'),
+      allow_tool_decrypt: decEl.checked
     }})
   }});
   const data = await res.json();
@@ -259,11 +272,18 @@ document.getElementById('f').addEventListener('submit', async e => {{
         tag = _normalize_tag(str(body.get("tag") or meta["tag"]))
         entry_type = str(body.get("type") or meta["type"]).strip().lower()
         secret_value = str(body.get("value") or "").strip()
+        raw_allow = body.get("allow_tool_decrypt")
+        allow_tool_decrypt = bool(raw_allow) if isinstance(raw_allow, bool) else (entry_type == "address")
         if not secret_value:
             raise HTTPException(status_code=400, detail="入力値が空です。")
 
-        scheme = _save_encrypted_tag(get_tags_path(), tag, entry_type, secret_value)
-        print(f"[secure-input] registered tag={tag} type={entry_type} scheme={scheme}", flush=True)
+        scheme = _save_encrypted_tag(
+            get_tags_path(), tag, entry_type, secret_value, allow_tool_decrypt=allow_tool_decrypt
+        )
+        print(
+            f"[secure-input] registered tag={tag} type={entry_type} allow_tool_decrypt={allow_tool_decrypt} scheme={scheme}",
+            flush=True,
+        )
         return JSONResponse({
             "ok": True,
             "tag": tag,
