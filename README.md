@@ -127,3 +127,9 @@ Leave them OFF in `/settings` if you don't need them.
    speech serve irodori-tts-mf --add-voice myvoice=myvoice.voice.gguf --host 127.0.0.1 --port 18080
    ```
 4. Start a local `/say` player (default `http://127.0.0.1:18081/say`, accepting `POST {"text": "...", "voice": "myvoice"}` and synthesizing via `:18080/v1/audio/speech`) and enable **Stage 5** in `/settings`.
+
+---
+
+## Recommended Companion Plugin: `gemini-rag` (for Hermes Agent)
+
+If you already use a Google API key with Live AI Router, pairing it with the companion Hermes Agent plugin **`gemini-rag`** (unlimited long-term RAG memory powered by Gemini Embedding 2 & 1 + Decisions API noise filter & parallel reranker) is recommended.

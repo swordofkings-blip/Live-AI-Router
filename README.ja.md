@@ -129,3 +129,9 @@ model:
    speech serve irodori-tts-mf --add-voice myvoice=myvoice.voice.gguf --host 127.0.0.1 --port 18080
    ```
 4. `POST /say`（`{"text": "...", "voice": "myvoice"}` を受けて `:18080/v1/audio/speech` で合成・再生するローカル読み上げサーバー、既定 `http://127.0.0.1:18081/say`）を起動し、`/settings` で **Stage 5** を ON にします。
+
+---
+
+## おすすめ併用プラグイン：`gemini-rag`（Hermes Agent 向け）
+
+Google API キーを使う場合は、別リポジトリの Hermes Agent プラグイン **`gemini-rag`**（Gemini Embedding 2 & 1 ＋ Decisions API による価値判定・並列リランカー付き長期記憶 RAG）との併用をおすすめします。Live AI Router と同じ Google API キーで長期記憶まで一気通貫で強化できます。
