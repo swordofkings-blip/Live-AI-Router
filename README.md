@@ -107,7 +107,10 @@ Leave them OFF in `/settings` if you don't need them.
 
 ### Stage 2: Local PII Guard (`llama.cpp` + `Qwen3Guard-Gen-4B`)
 
-1. Place `Qwen3Guard-Gen-4B.Q4_K_M.gguf` (~2.53 GB) into `models/`.
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)**: Local OpenAI-compatible inference server (`llama-server`) for GGUF models.
+- **[Qwen3Guard-Gen-4B](https://huggingface.co/Qwen/Qwen3Guard-Gen-4B)**: Multilingual (119 languages) generative safety & PII guardrail model by the Qwen team.
+
+1. Place a GGUF quantization of `Qwen3Guard-Gen-4B` (e.g. `Qwen3Guard-Gen-4B.Q4_K_M.gguf`, ~2.53 GB) into `models/`.
 2. Start `llama-server` on port `8087` (or run `.\start-guard.ps1` on Windows):
    ```bash
    llama-server -m models/Qwen3Guard-Gen-4B.Q4_K_M.gguf --host 127.0.0.1 --port 8087 -c 4096 --alias qwen3guard-4b -ngl 99
@@ -115,7 +118,10 @@ Leave them OFF in `/settings` if you don't need them.
    *(AMD Vulkan without Resizable BAR: set `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` beforehand.)*
 3. Enable **Stage 2** in `/settings` (`balanced` recommended).
 
-### Stage 5: Local Voice Notifications (`speech.cpp` + `Irodori-TTS-v4.1-Small-MF`)
+### Stage 5: Local Voice Notifications (`speech.cpp` + `Irodori-TTS`)
+
+- **[speech.cpp](https://github.com/nyosegawa/speech.cpp)**: Lightweight `ggml`-based C++ local speech engine (CPU / Metal / Vulkan) with an OpenAI-compatible `speech serve` endpoint.
+- **[Irodori-TTS](https://github.com/Aratako/Irodori-TTS)** ([Hugging Face Collection](https://huggingface.co/collections/Aratako/irodori-tts)): Lightweight Japanese-focused Flow Matching TTS model by Aratako supporting voice cloning and emoji-driven emotion control.
 
 1. Prepare the `speech.cpp` binary and `Irodori-TTS-v4.1-Small-MF` GGUF files in `SPEECH_MODEL_DIR`.
 2. Create a voice embedding from a reference `.wav`:

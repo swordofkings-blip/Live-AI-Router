@@ -109,7 +109,10 @@ model:
 
 ### Stage 2: ローカル PII 最終ガード（`llama.cpp` + `Qwen3Guard-Gen-4B`）
 
-1. `Qwen3Guard-Gen-4B.Q4_K_M.gguf`（約 2.53 GB）を `models/` へ配置します。
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)**：ローカルで GGUF モデルを高速推論できる OpenAI 互換サーバー（`llama-server`）。
+- **[Qwen3Guard-Gen-4B](https://huggingface.co/Qwen/Qwen3Guard-Gen-4B)**：Qwen チーム製の 119 言語対応ガードレールモデル。日本語の個人情報（PII）や安全性をローカル判定できます。
+
+1. `Qwen3Guard-Gen-4B` の GGUF 量子化版（例: `Qwen3Guard-Gen-4B.Q4_K_M.gguf`、約 2.53 GB）を `models/` へ配置します。
 2. `llama-server` をポート `8087` で起動します（Windows なら `.\start-guard.ps1` でも可）：
    ```bash
    llama-server -m models/Qwen3Guard-Gen-4B.Q4_K_M.gguf --host 127.0.0.1 --port 8087 -c 4096 --alias qwen3guard-4b -ngl 99
@@ -117,7 +120,10 @@ model:
    ※ AMD Radeon (Vulkan) で Resizable BAR が無効な環境では、起動前に `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` を設定すると高速化します。
 3. `/settings` で **Stage 2** を ON にします（厳格度は `balanced` 推奨）。
 
-### Stage 5: ローカル音声通知（`speech.cpp` + `Irodori-TTS-v4.1-Small-MF`）
+### Stage 5: ローカル音声通知（`speech.cpp` + `Irodori-TTS`）
+
+- **[speech.cpp](https://github.com/nyosegawa/speech.cpp)**：`ggml` ベースの軽量 C++ ローカル音声エンジン（CPU / Metal / Vulkan 対応、OpenAI 互換の `speech serve` 搭載）。
+- **[Irodori-TTS](https://github.com/Aratako/Irodori-TTS)**（[Hugging Face コレクション](https://huggingface.co/collections/Aratako/irodori-tts)）：Aratako 氏による日本語特化の軽量音声合成モデル（参照音声からの声クローン・絵文字による感情表現に対応）。
 
 1. `speech.cpp` バイナリと `Irodori-TTS-v4.1-Small-MF`（GGUF）を用意し、モデル配置先を `SPEECH_MODEL_DIR` に設定します。
 2. 参照音声（`.wav`）から声ファイルを作成します：
