@@ -2,9 +2,9 @@
 
 **English** | [日本語](README.ja.md)
 
-An OpenAI-compatible (`/v1/chat/completions`) **5-stage privacy-preserving & multi-model routing gateway** for local AI agents (such as Hermes Agent) and any OpenAI-compatible client.
+An OpenAI-compatible (`/v1/chat/completions`) **5-stage privacy-preserving & multi-model routing gateway**, primarily designed for **Hermes Agent (Desktop / CLI)** and compatible with any OpenAI-compatible client.
 
-Start the server and open `http://127.0.0.1:8086` to manage encrypted API keys, feature toggles, and routing rules directly from the local web UI.
+Start the server and open `http://127.0.0.1:8086` to manage encrypted API keys, feature toggles, and routing rules directly from the local web UI. Prompt instructions for opening the settings page or secure input container from chat are injected automatically by the router — no edits to `SOUL.md` or `AGENTS.md` required.
 
 ---
 

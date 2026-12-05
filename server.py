@@ -164,6 +164,26 @@ app.include_router(
 )
 
 
+def _local_ui_system_instruction(cfg: dict[str, Any]) -> str:
+    """設定画面・セキュア入力コンテナの呼び出し指示を自動生成する（SOUL.md/AGENTS.md の編集不要）。"""
+    srv = cfg.get("server") or {}
+    port = int(os.environ.get("SECURE_ROUTER_PORT") or srv.get("port") or 8086)
+    base_url = f"http://127.0.0.1:{port}"
+    open_settings_py = (BASE_DIR / "open_settings.py").as_posix()
+    open_secure_py = (BASE_DIR / "open_secure_input.py").as_posix()
+    parts = [
+        f"[Live AI Router ローカルUI] ユーザーから「設定出して」「設定画面を開いて」と頼まれたら、"
+        f"コマンド文字列はチャットに貼らず、terminal ツールがあれば `python \"{open_settings_py}\"` を実行してブラウザを開き、"
+        f"ツールが無ければ {base_url}/settings を案内すること。"
+    ]
+    if bool((cfg.get("secure_input_ui") or {}).get("enabled", True)):
+        parts.append(
+            f"「セキュアコンテナ出して」「住所・パスワード・電話番号を登録したい」と頼まれたら生の機密情報をチャット欄へ打たせず、"
+            f"terminal ツールがあれば `python \"{open_secure_py}\"` を実行し、無ければ {base_url}/secure-input を案内すること。"
+        )
+    return " ".join(parts)
+
+
 def _inject_hint_into_messages(messages: list[dict[str, Any]], hint: str, say_inst: str) -> list[dict[str, Any]]:
     """OpenAI 互換バックエンド向けに Router ヒントと <say> 指示を非破壊で差し込む。"""
     cloned = [dict(m) for m in messages]
@@ -341,7 +361,8 @@ async def chat_completions(request: Request):
     backend_cfg = backends_cfg[chosen_name]
     backend_type = str(backend_cfg.get("type") or "gemini_live")
     tts_cfg = cfg.get("irodori_tts") or {}
-    say_inst = say_system_instruction(tts_cfg)
+    say_parts = [p for p in (_local_ui_system_instruction(cfg), say_system_instruction(tts_cfg)) if p]
+    say_inst = "\n\n".join(say_parts)
 
     # ------------------------------------------------------------------
     # Stage 4: 選択されたバックエンドの実行
