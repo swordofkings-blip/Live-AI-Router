@@ -19,7 +19,7 @@
   "local_pii_guard": {
     "enabled": true,
     "base_url": "http://127.0.0.1:8087/v1",
-    "model": "qwen3guard-4b",
+    "model": "qwen3guard-0.6b",
     "timeout_sec": 6.0,
     "block_on_pii": true,
     "strict_level": "balanced",

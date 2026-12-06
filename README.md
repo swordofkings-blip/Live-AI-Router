@@ -108,16 +108,16 @@ Double-click **`install-startup.bat`** to register a logon task (or **`uninstall
 
 Leave them OFF in `/settings` if you don't need them.
 
-### Stage 2: Local PII Guard (`llama.cpp` + `Qwen3Guard-Gen-4B`)
+### Stage 2: Local PII Guard (`llama.cpp` + `Qwen3Guard-Gen-0.6B`)
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)**: Local OpenAI-compatible inference server (`llama-server`) for GGUF models.
-- **[Qwen3Guard-Gen-4B](https://huggingface.co/Qwen/Qwen3Guard-Gen-4B)**: Multilingual (119 languages) generative safety & PII guardrail model by the Qwen team.
-  - *For CPU-only machines without a GPU, the lightweight **[Qwen3Guard-Gen-0.6B](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B)** is recommended (or you can simply leave Stage 2 OFF in `/settings`).*
+- **[Qwen3Guard-Gen-0.6B](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B)**: Lightweight multilingual (119 languages) generative safety & PII guardrail model (~462 MB at Q4_K_M), paired with router-side Japanese financial/ID rules. Fits easily alongside other GPU apps and also runs smoothly on CPU-only machines.
+  - *If you have extra VRAM, **[Qwen3Guard-Gen-4B](https://huggingface.co/Qwen/Qwen3Guard-Gen-4B)** (~2.5 GB) is also supported as a drop-in upgrade.*
 
-1. Place a GGUF quantization of `Qwen3Guard-Gen-4B` (e.g. `Qwen3Guard-Gen-4B.Q4_K_M.gguf`, ~2.53 GB) into `models/`.
+1. Place a GGUF quantization of `Qwen3Guard-Gen-0.6B` (e.g. `Qwen3Guard-Gen-0.6B.Q4_K_M.gguf`, ~462 MB) into `models/`.
 2. Start `llama-server` on port `8087` (or run `.\start-guard.ps1` on Windows):
    ```bash
-   llama-server -m models/Qwen3Guard-Gen-4B.Q4_K_M.gguf --host 127.0.0.1 --port 8087 -c 4096 --alias qwen3guard-4b -ngl 99
+   llama-server -m models/Qwen3Guard-Gen-0.6B.Q4_K_M.gguf --host 127.0.0.1 --port 8087 -c 4096 --alias qwen3guard-0.6b -ngl 99
    ```
    *(AMD Vulkan without Resizable BAR: set `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` beforehand.)*
 3. Enable **Stage 2** in `/settings` (`balanced` recommended).

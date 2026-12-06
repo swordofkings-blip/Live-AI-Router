@@ -110,16 +110,16 @@ model:
 
 不要な場合は `/settings` から OFF のまま利用できます。
 
-### Stage 2: ローカル PII 最終ガード（`llama.cpp` + `Qwen3Guard-Gen-4B`）
+### Stage 2: ローカル PII 最終ガード（`llama.cpp` + `Qwen3Guard-Gen-0.6B`）
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)**：ローカルで GGUF モデルを高速推論できる OpenAI 互換サーバー（`llama-server`）。
-- **[Qwen3Guard-Gen-4B](https://huggingface.co/Qwen/Qwen3Guard-Gen-4B)**：Qwen チーム製の 119 言語対応ガードレールモデル。日本語の個人情報（PII）や安全性をローカル判定できます。
-  - ※ GPU がない環境（CPU のみ）では、軽量な **[Qwen3Guard-Gen-0.6B](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B)** の導入をおすすめします（または `/settings` で Stage 2 を OFF にして利用できます）。
+- **[Qwen3Guard-Gen-0.6B](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B)**：Qwen チーム製の 119 言語対応・超軽量ガードレールモデル（Q4_K_M 約 462 MB）。省 VRAM で他アプリと共存しやすく、GPU なし環境（CPU のみ）でも実用速度で動作します。日本の銀行口座・マイナンバー・公的 ID はルーター側の高精度補完ルールと併用して検知します。
+  - ※ VRAM に余裕がある環境では上位版の **[Qwen3Guard-Gen-4B](https://huggingface.co/Qwen/Qwen3Guard-Gen-4B)**（約 2.5 GB）もそのまま利用できます。
 
-1. `Qwen3Guard-Gen-4B` の GGUF 量子化版（例: `Qwen3Guard-Gen-4B.Q4_K_M.gguf`、約 2.53 GB）を `models/` へ配置します。
+1. `Qwen3Guard-Gen-0.6B` の GGUF 量子化版（例: `Qwen3Guard-Gen-0.6B.Q4_K_M.gguf`、約 462 MB）を `models/` へ配置します。
 2. `llama-server` をポート `8087` で起動します（Windows なら `.\start-guard.ps1` でも可）：
    ```bash
-   llama-server -m models/Qwen3Guard-Gen-4B.Q4_K_M.gguf --host 127.0.0.1 --port 8087 -c 4096 --alias qwen3guard-4b -ngl 99
+   llama-server -m models/Qwen3Guard-Gen-0.6B.Q4_K_M.gguf --host 127.0.0.1 --port 8087 -c 4096 --alias qwen3guard-0.6b -ngl 99
    ```
    ※ AMD Radeon (Vulkan) で Resizable BAR が無効な環境では、起動前に `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` を設定すると高速化します。
 3. `/settings` で **Stage 2** を ON にします（厳格度は `balanced` 推奨）。

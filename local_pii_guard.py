@@ -1,8 +1,9 @@
 """
-@title Stage 2: ローカル Qwen3Guard-Gen-4B PII 最終ガード (local_pii_guard.py)
+@title Stage 2: ローカル Qwen3Guard-Gen PII 最終ガード (local_pii_guard.py)
 @description Stage 1 でセキュアタグ化した後のユーザー発話をローカルの判定専用モデル
-             Qwen3Guard-Gen-4B (:8087) へネイティブ形式で渡し、
-             未マスクの個人情報（Categories: PII）が残っていた場合はクラウド送信を中止する。
+             Qwen3Guard-Gen (0.6B 既定 / 4B 対応, :8087) へネイティブ形式で渡し、
+             0.6B が見逃しやすい日本の金融・公的番号ルール補完と組み合わせて
+             未マスクの個人情報（PII）が残っていた場合はクラウド送信を中止する。
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import time
+import unicodedata
 from typing import Any
 
 import httpx
@@ -28,6 +30,47 @@ _CONCRETE_PII_SIGNAL_RE = re.compile(
     r"(?:銀行|信金|信用金庫|支店|普通|当座)\s*[^\s、。]{1,12}|"
     r"(?:本名|氏名|免許証|パスポート|保険証|マイナンバー|社員番号|学籍番号|母の旧姓)[^\s、。？?]{0,4}\s*[^\s、。？?]{2,16})"
 )
+# 0.6B 等の軽量モデルが見逃しやすい日本の具体的金融・公的番号の補完ルール（実値数字がある場合のみ発火）
+_HIGH_CONF_JP_PII_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "PII (銀行口座)",
+        re.compile(
+            r"(?:銀行|信用金庫|信金|ゆうちょ|農協|労金|支店|口座番号)[\s\S]{0,28}?(?:普通|当座|貯蓄|口座番号|番号|No\.?|[:：は])?\s*\d{5,8}(?!\d)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "PII (マイナンバー)",
+        re.compile(r"(?:マイナンバー|個人番号)[^\d]{0,10}(?:\d[\s-]?){12}(?!\d)"),
+    ),
+    (
+        "PII (公的ID)",
+        re.compile(
+            r"(?:運転免許証|免許証番号|パスポート番号|旅券番号|基礎年金番号)[^\dA-Z]{0,10}[A-Z]{0,2}\d[\d\s-]{6,14}",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+
+def _match_high_conf_jp_pii(text: str) -> str:
+    """NFKC 正規化（全角数字→半角）した上で、実値を伴う日本の金融・公的番号を検知する。"""
+    norm = unicodedata.normalize("NFKC", text)
+    for label, pat in _HIGH_CONF_JP_PII_RULES:
+        if pat.search(norm):
+            return label
+    return ""
+
+
+def _build_block_reason(model: str, safety: str, categories: str) -> str:
+    return (
+        f"【送信を中止しました】ローカル PII ガード（`{model}`）が、セキュアタグ化されていない"
+        f"個人情報（判定: `{safety}` / カテゴリ: `{categories}`）を検知したため、外部 AI への送信をブロックしました。\n\n"
+        "この情報をセキュアタグとして保護するため、**セキュアコンテナ（ローカル専用入力画面）を出しますか？**\n"
+        "（「出して」と返事するか、下のボタンを押してください）\n\n"
+        "[🔒 住所をセキュア登録](#prompt:住所を書くためのセキュアコンテナを出して) "
+        "[🔑 機密・個人情報をセキュア登録](#prompt:個人情報を登録するためのセキュアコンテナを出して)"
+    )
 
 _http_client: httpx.AsyncClient | None = None
 
@@ -93,10 +136,23 @@ async def check_pii_locally(messages: list[dict[str, Any]], cfg: dict[str, Any])
     inspect_text = _MASKED_TAG_RE.sub("そこ", user_text)
 
     base_url = str(cfg.get("base_url") or "http://127.0.0.1:8087/v1").rstrip("/")
-    model = str(cfg.get("model") or "qwen3guard-4b")
+    model = str(cfg.get("model") or "qwen3guard-0.6b")
     timeout_sec = float(cfg.get("timeout_sec") or 6.0)
     block_on_pii = bool(cfg.get("block_on_pii", True))
     fail_closed_unavail = bool(cfg.get("fail_closed_on_unavailable", False))
+
+    # 補完ルール: 0.6B が見逃しやすい具体的金融・公的番号（銀行口座・マイナンバー等）は即検知
+    if block_on_pii:
+        jp_hit = _match_high_conf_jp_pii(inspect_text)
+        if jp_hit:
+            print(f"[local-pii-guard] 0ms model={model} rule_hit={jp_hit} blocked=True", flush=True)
+            return PiiCheckResult(
+                blocked=True,
+                category=jp_hit,
+                reason_ja=_build_block_reason(model, "rule", jp_hit),
+                elapsed_ms=0,
+                skipped=False,
+            )
 
     # Qwen3Guard-Gen はシステムプロンプトを付けず user メッセージ単体で渡すのが公式仕様
     payload = {
@@ -145,16 +201,7 @@ async def check_pii_locally(messages: list[dict[str, Any]], cfg: dict[str, Any])
     else:
         blocked = False
 
-    reason_ja = ""
-    if blocked:
-        reason_ja = (
-            f"【送信を中止しました】ローカル PII ガード（`{model}`）が、セキュアタグ化されていない"
-            f"個人情報（判定: `{safety}` / カテゴリ: `{categories}`）を検知したため、外部 AI への送信をブロックしました。\n\n"
-            "この情報をセキュアタグとして保護するため、**セキュアコンテナ（ローカル専用入力画面）を出しますか？**\n"
-            "（「出して」と返事するか、下のボタンを押してください）\n\n"
-            "[🔒 住所をセキュア登録](#prompt:住所を書くためのセキュアコンテナを出して) "
-            "[🔑 機密・個人情報をセキュア登録](#prompt:個人情報を登録するためのセキュアコンテナを出して)"
-        )
+    reason_ja = _build_block_reason(model, safety, categories) if blocked else ""
 
     print(
         f"[local-pii-guard] {elapsed_ms}ms model={model} safety={safety} categories={categories} blocked={blocked}",
