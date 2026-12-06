@@ -507,7 +507,8 @@ async def chat_completions(request: Request):
     backend_cfg = backends_cfg[chosen_name]
     backend_type = str(backend_cfg.get("type") or "gemini_live")
     tts_cfg = cfg.get("irodori_tts") or {}
-    is_bg = is_background_request(tagged_messages)
+    req_max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
+    is_bg = is_background_request(tagged_messages, tools=tools, stream=stream, max_tokens=req_max_tokens)
     say_parts = (
         []
         if is_bg

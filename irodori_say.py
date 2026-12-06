@@ -37,11 +37,42 @@ _BG_PROMPT_MARKERS = (
 )
 
 
-def is_background_request(messages: list[dict[str, Any]]) -> bool:
-    """メモリ振り返り・タイトル生成・要約などの裏処理リクエストかどうかを判定する。"""
+# Hermes の裏レビュー (background_review) にのみ渡されるツールホワイトリスト
+_BG_REVIEW_TOOL_NAMES = {"memory", "skill_manage", "skill_view", "skills_list", "rag_memory"}
+
+
+def is_background_request(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    stream: bool = True,
+    max_tokens: int | None = None,
+) -> bool:
+    """メモリ振り返り・タイトル生成・要約などの裏処理リクエストかどうかを構造＋文言で判定する。"""
+    # 1. 非ストリーミング＋ツールなし（タイトル生成・要約・分類などの補助呼び出し）
+    if not stream and not tools:
+        return True
+    # 2. 極端に小さい max_tokens（タイトル・ラベル生成など）
+    if max_tokens is not None:
+        try:
+            if 0 < int(max_tokens) <= 256:
+                return True
+        except Exception:
+            pass
+    # 3. ツールが記憶・スキル管理系のみに制限されている場合（Hermes background_review フォーク）
+    if tools:
+        tool_names: set[str] = set()
+        for t in tools:
+            if isinstance(t, dict):
+                fn = t.get("function") or {}
+                name = str(fn.get("name") or t.get("name") or "").strip()
+                if name:
+                    tool_names.add(name)
+        if tool_names and tool_names.issubset(_BG_REVIEW_TOOL_NAMES):
+            return True
+
     if not messages:
         return False
-    # 直近の user メッセージおよび system メッセージ先頭を軽く確認
+    # 4. 直近の user メッセージおよび system メッセージ先頭のキーワード確認
     check_texts: list[str] = []
     if messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
         check_texts.append(messages[0]["content"][:600].lower())
