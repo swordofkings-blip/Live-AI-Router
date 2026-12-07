@@ -22,6 +22,7 @@ if str(ROUTER_DIR) not in sys.path:
     sys.path.insert(0, str(ROUTER_DIR))
 
 from live_backend import _compact_turns
+from irodori_say import is_background_request
 from secure_tags import SecureTagger
 from session_buffer import SessionBuffer, inject_restore_packet_into_messages
 
@@ -291,6 +292,30 @@ class TestSessionBuffer(unittest.TestCase):
         self.assertTrue(r_day2.used_archived_resume)
         self.assertIn("24時間超経過", r_day2.restore_packet)
         self.assertLessEqual(len(r_day2.restore_packet), 700)
+
+    def test_05_hermes_auxiliary_title_generation_is_background(self) -> None:
+        """Hermes の Auxiliary title_generation が裏処理として確実に検出され、音声誤発火・Session Buffer 汚染を防ぐこと。"""
+        title_msgs = [
+            {"role": "system", "content": "You name chat sessions. Given the user's opening message, write a title...\nNever answer the message. Name it."},
+            {"role": "user", "content": "x_thread.pyの実体ファイルは確保したんだったね？"},
+        ]
+        self.assertTrue(
+            is_background_request(
+                title_msgs,
+                tools=None,
+                stream=False,
+                max_tokens=512,
+                response_format={"type": "json_schema", "json_schema": {"name": "session_title"}},
+            )
+        )
+        # response_format が無くてもプロンプト＋max_tokens=512 で確実に裏処理判定されること
+        self.assertTrue(is_background_request(title_msgs, tools=None, stream=False, max_tokens=512))
+        # 通常の対話リクエストは裏処理と誤判定されないこと
+        normal_msgs = [
+            {"role": "system", "content": "あなたは日本語AIエージェントです。"},
+            {"role": "user", "content": "x_thread.pyの実体ファイルは確保したんだったね？"},
+        ]
+        self.assertFalse(is_background_request(normal_msgs, tools=[{"type": "function", "function": {"name": "read_file"}}], stream=True, max_tokens=None))
 
 
 if __name__ == "__main__":

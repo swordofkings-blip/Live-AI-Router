@@ -31,7 +31,7 @@ _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _RAW_URL_RE = re.compile(r"https?://\S+")
 MAX_SAY_CHARS = 240
 
-# Hermes 等の裏処理（メモリ振り返り・タイトル生成・要約圧縮）で勝手に音声発火するのを防ぐ判定キーワード
+# Hermes 等の裏処理（メモリ振り返り・タイトル生成・要約圧縮・検索要約）で勝手に音声発火・Session Buffer 汚染するのを防ぐ判定キーワード
 _BG_PROMPT_MARKERS = (
     "review the conversation",
     "self-improvement",
@@ -39,8 +39,14 @@ _BG_PROMPT_MARKERS = (
     "generate a short title",
     "generate a concise title",
     "session title",
+    "you name chat sessions",
+    "never answer the message. name it",
+    'reply with json only: {"title"',
     "summarize the conversation",
     "conversation summary",
+    "concise summary of",
+    "structured summary",
+    "context compaction",
     "memory review",
     "skill review",
     "background review",
@@ -70,12 +76,19 @@ def is_background_request(
     tools: list[dict[str, Any]] | None = None,
     stream: bool = True,
     max_tokens: int | None = None,
+    response_format: Any = None,
 ) -> bool:
     """メモリ振り返り・タイトル生成・要約などの裏処理リクエストかどうかを構造＋文言で判定する。"""
-    # 1. 極端に小さい max_tokens（タイトル・ラベル生成など）
+    # 0. response_format (json_schema / json_object) 指定はタイトル生成等の構造化裏処理
+    if isinstance(response_format, dict) and str(response_format.get("type") or "").lower() in ("json_schema", "json_object"):
+        return True
+    # 1. 極端に小さい max_tokens（タイトル・ラベル生成など。非ストリーミングかつツール無しなら512以下も裏処理扱い）
     if max_tokens is not None:
         try:
-            if 0 < int(max_tokens) <= 256:
+            mt = int(max_tokens)
+            if 0 < mt <= 256:
+                return True
+            if 0 < mt <= 512 and not stream and not tools:
                 return True
         except Exception:
             pass

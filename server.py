@@ -592,7 +592,13 @@ async def chat_completions(request: Request):
         tagged_messages = raw_messages
 
     tts_cfg = cfg.get("irodori_tts") or {}
-    is_bg = is_background_request(tagged_messages, tools=tools, stream=stream, max_tokens=req_max_tokens)
+    is_bg = is_background_request(
+        tagged_messages,
+        tools=tools,
+        stream=stream,
+        max_tokens=req_max_tokens,
+        response_format=body.get("response_format"),
+    )
 
     # ------------------------------------------------------------------
     # Stage 2: ローカル Qwen3Guard PII 最終ガード（未マスク個人情報検知で送信中止）
