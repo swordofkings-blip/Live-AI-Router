@@ -12,6 +12,7 @@ import asyncio
 import json
 import re
 import time
+import unicodedata
 import uuid
 from typing import Any, AsyncIterator
 
@@ -46,6 +47,36 @@ _QUOTA_ERR_KEYWORDS = (
     "1011", "1008", "overloaded", "unavailable", "too many",
 )
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>\s*", re.DOTALL | re.IGNORECASE)
+_LEAKED_THINK_MARKERS = (
+    "事実と推測の切り分け",
+    "ステップごとの論理検証",
+    "反例や注意点の確認",
+    "前提整理:",
+    "前提整理：",
+    "<think>",
+    "</think>",
+)
+_CLEAN_SENTENCE_ENDINGS = set("。！？!?.」』)）】]`>…~〜♪")
+
+
+def _is_corrupted_audio_fallback(text: str) -> bool:
+    """
+    @title 音声フォールバック出力の破損・思考漏れ判定
+    @description emit_text_response を経由せず outputTranscription に落ちた文が
+                 思考メモの漏れや途中切れかどうかを判定する。
+    @param text バッファリングされた outputTranscription / text 結合文字列
+    @returns 異常（リトライ対象）なら True、正常に完結していれば False
+    """
+    s = (text or "").strip()
+    if not s:
+        return True
+    if any(m in s for m in _LEAKED_THINK_MARKERS):
+        return True
+    if len(s) >= 12:
+        last = s[-1]
+        if last not in _CLEAN_SENTENCE_ENDINGS and unicodedata.category(last)[0] not in ("P", "S"):
+            return True
+    return False
 
 
 def _trim_desc(text: str, limit: int) -> str:
@@ -409,9 +440,17 @@ class GeminiLiveBackend:
                         for t in delta_turns
                     )
                 ):
-                    payload: dict[str, Any] = {
-                        "toolResponse": {"functionResponses": [p["functionResponse"] for t in delta_turns for p in t.get("parts") or []]}
-                    }
+                    fn_responses = []
+                    for t in delta_turns:
+                        for p in t.get("parts") or []:
+                            fr = dict(p["functionResponse"])
+                            resp_obj = fr.get("response")
+                            if isinstance(resp_obj, dict) and "_next" not in resp_obj:
+                                resp_copy = dict(resp_obj)
+                                resp_copy["_next"] = f"音声で喋らず、必要な次の実ツールまたは {VIRTUAL_REPLY_TOOL} を実行してください。"
+                                fr["response"] = resp_copy
+                            fn_responses.append(fr)
+                    payload: dict[str, Any] = {"toolResponse": {"functionResponses": fn_responses}}
                 else:
                     payload = {"clientContent": {"turns": delta_turns, "turnComplete": True}}
 
@@ -420,6 +459,8 @@ class GeminiLiveBackend:
                 awaiting_after_think = False
                 post_think_empty_completes = 0
                 think_steps = 0
+                buffered_audio_parts: list[str] = []
+                retry_fresh = False
                 try:
                     if not reconnected:
                         while True:
@@ -536,23 +577,36 @@ class GeminiLiveBackend:
                             continue
                         out_trans = sc.get("outputTranscription")
                         if isinstance(out_trans, dict) and out_trans.get("text"):
-                            received_output = True
                             received_final_output = True
-                            yield {"type": "text", "text": out_trans["text"]}
+                            buffered_audio_parts.append(str(out_trans["text"]))
                         model_turn = sc.get("modelTurn")
                         if isinstance(model_turn, dict):
                             for part in model_turn.get("parts") or []:
                                 if isinstance(part, dict) and part.get("text") and not part.get("thought"):
-                                    received_output = True
                                     received_final_output = True
-                                    yield {"type": "text", "text": part["text"]}
+                                    buffered_audio_parts.append(str(part["text"]))
                         if sc.get("turnComplete"):
                             if awaiting_after_think and not received_final_output:
                                 post_think_empty_completes += 1
                                 continue
                             if received_final_output or reconnected:
+                                if buffered_audio_parts:
+                                    combined_audio = "".join(buffered_audio_parts).strip()
+                                    if attempt == 0 and _is_corrupted_audio_fallback(combined_audio):
+                                        print(
+                                            f"[live-backend] corrupted/truncated audio fallback detected "
+                                            f"(chars={len(combined_audio)}) -> retrying fresh WS",
+                                            flush=True,
+                                        )
+                                        await self.close()
+                                        retry_fresh = True
+                                        break
+                                    received_output = True
+                                    yield {"type": "text", "text": combined_audio}
                                 yield {"type": "done"}
                                 return
+                    if retry_fresh:
+                        continue
                 except Exception:
                     await self.close()
                     if attempt == 0 and not received_output:
