@@ -26,6 +26,7 @@ _ANY_SAY_TAG_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _ORPHAN_SAY_TAG_RE = re.compile(r"</?say(?:\s+[^>]*)?>", re.IGNORECASE)
+_TRAILING_VOICE_QUOTE_RE = re.compile(r"(?:\s*\n+\s*>\s*🔊[^\n]*)+$", re.MULTILINE)
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _RAW_URL_RE = re.compile(r"https?://\S+")
 MAX_SAY_CHARS = 240
@@ -135,6 +136,13 @@ def _strip_stray_say_tags(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
 
 
+def _strip_trailing_voice_quotes(text: str) -> str:
+    """モデルが過去履歴を模倣して本文末尾に自書した `> 🔊 ...` 行を除去する。"""
+    if not text or "🔊" not in text:
+        return text
+    return _TRAILING_VOICE_QUOTE_RE.sub("", text.rstrip()).rstrip()
+
+
 def _clean_spoken_text(raw: str) -> str:
     """音声読み上げ用テキストからタグ・Markdown記号・URLを除去して整形する。"""
     if not raw:
@@ -197,7 +205,7 @@ def speak_and_format_say(
     @param req_voice 明示ボイス名（任意）
     @returns ユーザー表示用の整形済みテキスト
     """
-    clean_body = _strip_stray_say_tags(body or "")
+    clean_body = _strip_trailing_voice_quotes(_strip_stray_say_tags(body or ""))
     clean_spoken = _clean_spoken_text(spoken or "")
 
     enabled = bool(cfg.get("enabled", False)) and not suppress_speech
@@ -227,7 +235,21 @@ def process_say_output(text: str, cfg: dict[str, Any], suppress_speech: bool = F
 
     match = _TAIL_SAY_RE.search(text)
     if not match:
-        return _strip_stray_say_tags(text)
+        cleaned = _strip_stray_say_tags(text)
+        # 万一モデルが `> 🔊 ...` を連続出力した場合も最後の1行に正規化せず重複だけ潰す
+        lines = cleaned.splitlines()
+        deduped: list[str] = []
+        prev_voice = ""
+        for ln in lines:
+            st = ln.strip()
+            if st.startswith("> 🔊"):
+                if st == prev_voice:
+                    continue
+                prev_voice = st
+            elif st:
+                prev_voice = ""
+            deduped.append(ln)
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(deduped)).strip()
 
     trailing = (match.group(3) or "").strip()
     # コードブロック内の解説例（後ろに ``` がある等）は発話せず、ブロック外の残留タグのみ除去する

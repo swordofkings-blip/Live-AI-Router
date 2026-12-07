@@ -68,6 +68,7 @@ _ANY_SAY_TAG_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _ORPHAN_SAY_TAG_RE = re.compile(r"</?say(?:\s+[^>]*)?>", re.IGNORECASE)
+_TRAILING_VOICE_QUOTE_RE = re.compile(r"(?:\s*\n+\s*>\s*🔊[^\n]*)+$", re.MULTILINE)
 _LEAKED_PROMPT_ECHO_RE = re.compile(
     r"^(?:を記述する。\s*)?(?:\s*[-・*]\s*末尾に完了を知らせる短いひとこと[^。\n]*?(?:<say>.*?</say>)?[^。\n]*?(?:で添える。?|添えること。?)\s*)+",
     re.DOTALL,
@@ -195,7 +196,7 @@ def _convert_tools(
             "type": "STRING",
             "description": (
                 "ユーザーに表示する純粋な日本語Markdown回答全文のみ。"
-                "思考メモ・前提整理・手順の自己言及・<think>/<say>タグは絶対に混ぜないこと。"
+                "思考メモ・前提整理・手順の自己言及・<think>/<say>タグ・『> 🔊』行は絶対に混ぜないこと。"
             ),
         },
     }
@@ -340,6 +341,15 @@ def _sanitize_markdown_and_extract_leaks(
         cleaned_segments.append(seg_clean)
 
     clean_md = "".join(cleaned_segments)
+    # モデルが過去履歴を模倣して markdown 末尾に書いた `> 🔊 ...` 行を除去（say 未指定なら中身だけ回収）
+    if "🔊" in clean_md:
+        m_vq = _TRAILING_VOICE_QUOTE_RE.search(clean_md)
+        if m_vq:
+            if not explicit_say and not harvested_say:
+                last_line = [ln.strip() for ln in m_vq.group(0).splitlines() if ln.strip().startswith(">")]
+                if last_line:
+                    harvested_say = re.sub(r"^>\s*🔊\s*", "", last_line[-1]).strip()
+            clean_md = clean_md[: m_vq.start()].rstrip()
     clean_md = re.sub(r"\n{3,}", "\n\n", clean_md).strip()
     final_say = " ".join((explicit_say or harvested_say).split()).strip()
     # say 側にも誤ってタグが混入していれば除去
@@ -421,7 +431,8 @@ def _convert_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[st
             turns.append({"role": "user", "parts": _extract_parts(msg.get("content")) or [{"text": " "}]})
         elif role == "assistant":
             parts: list[dict[str, Any]] = []
-            t = _extract_text(msg.get("content"))
+            # 過去ターンのルーター付与 `> 🔊 ...` を履歴から外し、モデルが本文へ模倣出力するのを防ぐ
+            t = _TRAILING_VOICE_QUOTE_RE.sub("", _extract_text(msg.get("content")).rstrip()).rstrip()
             if t:
                 parts.append({"text": t})
             for tc in msg.get("tool_calls") or []:
