@@ -26,9 +26,9 @@ GEMINI_WS_BASE = (
 VIRTUAL_REPLY_TOOL = "emit_text_response"
 VIRTUAL_THINK_TOOL = "think"
 MAX_THINK_STEPS_PER_TURN = 2  # 1ターン内で think を連続許可する上限（無限ループ防止）
-# ツール説明の上限文字数（cronjob_manage や skill_manage 等の多機能ツールの action 一覧が途切れないよう 400 / 200 を確保）
-MAX_TOOL_DESC_CHARS = 400
-MAX_PARAM_DESC_CHARS = 200
+# ツール説明の上限文字数（0以下で切り詰め無効。多機能ツールの注意書きを全文渡すため既定は切り詰めなし）
+MAX_TOOL_DESC_CHARS = 0
+MAX_PARAM_DESC_CHARS = 0
 MAX_RECONNECT_TURNS = 16
 MAX_OLD_PART_CHARS = 300
 
@@ -82,7 +82,9 @@ def _is_corrupted_audio_fallback(text: str) -> bool:
 
 def _trim_desc(text: str, limit: int) -> str:
     cleaned = " ".join(text.split()).strip()
-    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+    if limit <= 0 or len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:limit] + "…"
 
 
 def _sanitize_schema(schema: Any) -> dict[str, Any]:
