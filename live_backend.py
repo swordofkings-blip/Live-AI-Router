@@ -30,8 +30,13 @@ MAX_THINK_STEPS_PER_TURN = 2  # 1ターン内で think を連続許可する上�
 # ツール説明の上限文字数（0以下で切り詰め無効。多機能ツールの注意書きを全文渡すため既定は切り詰めなし）
 MAX_TOOL_DESC_CHARS = 0
 MAX_PARAM_DESC_CHARS = 0
-MAX_RECONNECT_TURNS = 16
-MAX_OLD_PART_CHARS = 300
+MAX_RECONNECT_TURNS = 16  # 通常再接続時に引き継ぐ最大ターン数
+MAX_OLD_PART_CHARS = 300  # 通常再接続時に古いターン本文・ツール結果を圧縮する上限文字数
+MAX_TOOL_RESULT_CHARS = 6000  # 1回の巨大ツール結果（web_extract 等）で Live WS が詰まるのを防ぐ上限文字数
+MAX_WS_TOOL_TURNS = 5  # 同一 Live WS で連続処理するツールターン上限（超過前に新鮮セッションへ予防引き継ぎ）
+MAX_WS_CUMULATIVE_CHARS = 14000  # 同一 Live WS への累計送信文字数上限（超過前に新鮮セッションへ予防引き継ぎ）
+RECOVERY_RECONNECT_TURNS = 8  # 途中切れリカバリ再接続時に引き継ぐ最大ターン数（強圧縮）
+RECOVERY_OLD_PART_CHARS = 180  # 途中切れリカバリ再接続時の古いパート圧縮上限文字数
 
 VIRTUAL_REPLY_INSTRUCTION = (
     "[CRITICAL OUTPUT RULE] 複雑な依頼やツール選択では、実ツールを呼ぶ前にまず "
@@ -254,6 +259,16 @@ def _extract_parts(content: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _smart_clip_tool_result(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
+    """巨大なツール出力（web_extract 等）を先頭60%＋末尾40%にスマート圧縮し Live WS の詰まりを防ぐ。"""
+    if not text or len(text) <= limit:
+        return text
+    head = int(limit * 0.6)
+    tail = max(200, limit - head)
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n...[中略: {omitted}文字省略]...\n{text[-tail:]}"
+
+
 def _convert_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
     sys_parts: list[str] = []
     turns: list[dict[str, Any]] = []
@@ -293,16 +308,36 @@ def _convert_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[st
         elif role == "tool":
             tc_id = msg.get("tool_call_id", "")
             fn_name = msg.get("name") or id_to_name.get(tc_id, "tool")
+            clipped_res = _smart_clip_tool_result(_extract_text(msg.get("content")))
             turns.append({
                 "role": "user",
-                "parts": [{"functionResponse": {"id": tc_id, "name": fn_name, "response": {"result": _extract_text(msg.get("content"))}}}],
+                "parts": [{"functionResponse": {"id": tc_id, "name": fn_name, "response": {"result": clipped_res}}}],
             })
     return "\n\n".join(sys_parts), turns
 
 
-def _compact_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if len(turns) > MAX_RECONNECT_TURNS:
-        sliced = turns[-MAX_RECONNECT_TURNS:]
+def _compact_turns(
+    turns: list[dict[str, Any]],
+    max_turns: int = MAX_RECONNECT_TURNS,
+    old_part_chars: int = MAX_OLD_PART_CHARS,
+) -> list[dict[str, Any]]:
+    """
+    @title 再接続・セッション引き継ぎ用の履歴圧縮
+    @description 長期セッションで履歴が上限を超えた際、先頭の元のユーザー依頼をゴールアンカーとして
+                 保持した上で直近 max_turns 件へ圧縮し、古いツール出力を短縮する。
+    """
+    goal_anchor_text = ""
+    if len(turns) > max_turns:
+        # 引き継ぎ時に元の依頼内容を見失わないよう、最初の通常ユーザー発話をアンカー抽出
+        for t in turns:
+            parts = t.get("parts") or []
+            if t.get("role") == "user" and parts and not all("functionResponse" in p for p in parts):
+                raw_goal = " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict) and "text" in p).strip()
+                if raw_goal:
+                    goal_anchor_text = raw_goal[:400]
+                break
+
+        sliced = turns[-max_turns:]
         start_idx = 0
         for i, t in enumerate(sliced):
             parts = t.get("parts") or []
@@ -310,30 +345,43 @@ def _compact_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 start_idx = i
                 break
         turns = sliced[start_idx:]
+        if not turns:
+            # 全てツール往復だった場合でも先頭が孤立 functionResponse にならないよう安全に切り出す
+            turns = sliced[-2:]
+
     if len(turns) <= 2:
-        return turns
-    cutoff = len(turns) - 2
-    out: list[dict[str, Any]] = []
-    for idx, t in enumerate(turns):
-        if idx >= cutoff:
-            out.append(t)
-            continue
-        new_parts: list[dict[str, Any]] = []
-        for p in t.get("parts") or []:
-            if not isinstance(p, dict):
+        out = list(turns)
+    else:
+        cutoff = len(turns) - 2
+        out = []
+        for idx, t in enumerate(turns):
+            if idx >= cutoff:
+                out.append(t)
                 continue
-            if "text" in p and isinstance(p["text"], str) and len(p["text"]) > MAX_OLD_PART_CHARS:
-                new_parts.append({"text": p["text"][:MAX_OLD_PART_CHARS] + "…(省略)"})
-            elif "functionResponse" in p and isinstance(p["functionResponse"], dict):
-                fr = dict(p["functionResponse"])
-                resp = dict(fr.get("response") or {})
-                if isinstance(resp.get("result"), str) and len(resp["result"]) > MAX_OLD_PART_CHARS:
-                    resp["result"] = resp["result"][:MAX_OLD_PART_CHARS] + "…(省略)"
-                fr["response"] = resp
-                new_parts.append({"functionResponse": fr})
-            else:
-                new_parts.append(p)
-        out.append({"role": t.get("role", "user"), "parts": new_parts or [{"text": " "}]})
+            new_parts: list[dict[str, Any]] = []
+            for p in t.get("parts") or []:
+                if not isinstance(p, dict):
+                    continue
+                if "text" in p and isinstance(p["text"], str) and len(p["text"]) > old_part_chars:
+                    new_parts.append({"text": p["text"][:old_part_chars] + "…(省略)"})
+                elif "functionResponse" in p and isinstance(p["functionResponse"], dict):
+                    fr = dict(p["functionResponse"])
+                    resp = dict(fr.get("response") or {})
+                    if isinstance(resp.get("result"), str) and len(resp["result"]) > old_part_chars:
+                        resp["result"] = resp["result"][:old_part_chars] + "…(省略)"
+                    fr["response"] = resp
+                    new_parts.append({"functionResponse": fr})
+                else:
+                    new_parts.append(p)
+            out.append({"role": t.get("role", "user"), "parts": new_parts or [{"text": " "}]})
+
+    if goal_anchor_text:
+        first_txt = ""
+        if out and out[0].get("role") == "user":
+            first_txt = " ".join(str(p.get("text") or "") for p in (out[0].get("parts") or []) if isinstance(p, dict))
+        if goal_anchor_text[:60] not in first_txt:
+            out.insert(0, {"role": "user", "parts": [{"text": f"[引き継ぎ・元の依頼]: {goal_anchor_text}"}]})
+            out.insert(1, {"role": "model", "parts": [{"text": "了解しました。元の依頼を引き継いで作業を継続します。"}]})
     return out
 
 
@@ -347,6 +395,8 @@ class GeminiLiveBackend:
         self._setup_hash: str = ""
         self._sent_turn_count: int = 0
         self._history_prefix_hash: str = ""
+        self._ws_tool_turns: int = 0
+        self._ws_sent_chars: int = 0
         self._pending_virtual_calls: list[dict[str, str]] = []
         self._session_max_age_sec = session_max_age_sec
         self._ws_timeout_sec = ws_timeout_sec
@@ -362,6 +412,8 @@ class GeminiLiveBackend:
         self._setup_hash = ""
         self._sent_turn_count = 0
         self._history_prefix_hash = ""
+        self._ws_tool_turns = 0
+        self._ws_sent_chars = 0
         self._pending_virtual_calls = []
 
     @staticmethod
@@ -384,9 +436,22 @@ class GeminiLiveBackend:
             json.dumps(setup_cfg, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
         total_turns = len(turns)
+        # 予防的セッション引き継ぎ: 連続ツール回数または累計送信文字数が閾値に達したら壊れる前に新鮮 WS へ張り替え
+        needs_handoff = (
+            self._ws_tool_turns >= MAX_WS_TOOL_TURNS
+            or self._ws_sent_chars >= MAX_WS_CUMULATIVE_CHARS
+        )
+        if needs_handoff and self._ws is not None:
+            print(
+                f"[live-backend] proactive session handoff "
+                f"(tool_turns={self._ws_tool_turns}, sent_chars={self._ws_sent_chars}) -> fresh WS",
+                flush=True,
+            )
+
         # H-3 対策: 既送信ターンまでの履歴プレフィックスが完全一致する場合のみ WS を再利用（別セッション混線防止）
         if (
-            self._is_alive()
+            not needs_handoff
+            and self._is_alive()
             and setup_hash == self._setup_hash
             and self._sent_turn_count > 0
             and total_turns > self._sent_turn_count
@@ -420,31 +485,38 @@ class GeminiLiveBackend:
         system_text, turns = _convert_messages(messages)
         thinking_cfg = _build_thinking_config(model_name, reasoning_effort)
         non_blocking = bool(thinking_cfg and "thinkingLevel" in thinking_cfg)
-        think_enabled = str(reasoning_effort or "medium").strip().lower() not in ("none", "off", "0")
-        tools_payload = _convert_tools(
-            openai_tools,
-            non_blocking=non_blocking,
-            enable_think_tool=think_enabled,
-            require_say=("VOICE NOTIFY" in say_instruction),
-        )
-
+        think_enabled_base = str(reasoning_effort or "medium").strip().lower() not in ("none", "off", "0")
         gen_cfg: dict[str, Any] = {"responseModalities": ["AUDIO"]}
         if thinking_cfg:
             gen_cfg["thinkingConfig"] = thinking_cfg
-
-        think_guide = _think_instruction(reasoning_effort)
-        rule_parts = [VIRTUAL_REPLY_INSTRUCTION, think_guide, say_instruction]
-        active_rule = " ".join(p for p in rule_parts if p).strip()
-        full_system = f"{active_rule}\n\n{system_text}\n\n{active_rule}" if system_text else active_rule
-
         model_path = model_name if model_name.startswith("models/") else f"models/{model_name}"
-        setup_cfg: dict[str, Any] = {
-            "model": model_path,
-            "generationConfig": gen_cfg,
-            "outputAudioTranscription": {},
-            "systemInstruction": {"parts": [{"text": full_system}]},
-            "tools": tools_payload,
-        }
+
+        def _build_setup_cfg(recovery_mode: bool) -> dict[str, Any]:
+            # リカバリ引き継ぎ時は <think> 指示・think ツールを外して実行/最終回答に集中させる
+            use_think = think_enabled_base and not recovery_mode
+            tools_payload = _convert_tools(
+                openai_tools,
+                non_blocking=non_blocking,
+                enable_think_tool=use_think,
+                require_say=("VOICE NOTIFY" in say_instruction),
+            )
+            think_guide = "" if recovery_mode else _think_instruction(reasoning_effort)
+            recovery_rule = (
+                "[RECOVERY HANDOFF] 直前の応答が途中で途切れたため、思考メモや前提整理は一切書かず、"
+                f"直ちに必要な実ツールまたは {VIRTUAL_REPLY_TOOL} ツールを実行して作業を完遂すること。"
+                if recovery_mode
+                else ""
+            )
+            rule_parts = [VIRTUAL_REPLY_INSTRUCTION, recovery_rule, think_guide, say_instruction]
+            active_rule = " ".join(p for p in rule_parts if p).strip()
+            full_system = f"{active_rule}\n\n{system_text}\n\n{active_rule}" if system_text else active_rule
+            return {
+                "model": model_path,
+                "generationConfig": gen_cfg,
+                "outputAudioTranscription": {},
+                "systemInstruction": {"parts": [{"text": full_system}]},
+                "tools": tools_payload,
+            }
 
         if turns and turns[-1].get("role") == "user":
             last_parts = turns[-1].get("parts") or []
@@ -463,10 +535,19 @@ class GeminiLiveBackend:
                 last_parts.append({"text": f"{router_hint}\n{reminder}" if router_hint else reminder})
                 turns[-1]["parts"] = last_parts
 
+        recovery_mode = False
         async with self._lock:
             for attempt in range(2):
+                setup_cfg = _build_setup_cfg(recovery_mode=recovery_mode)
                 ws, reconnected = await self._ensure_connected(api_key, setup_cfg, turns)
-                delta_turns = _compact_turns(turns) if reconnected else turns[self._sent_turn_count :]
+                if reconnected:
+                    delta_turns = (
+                        _compact_turns(turns, max_turns=RECOVERY_RECONNECT_TURNS, old_part_chars=RECOVERY_OLD_PART_CHARS)
+                        if recovery_mode
+                        else _compact_turns(turns)
+                    )
+                else:
+                    delta_turns = turns[self._sent_turn_count :]
                 if (
                     not reconnected
                     and len(delta_turns) >= 2
@@ -524,9 +605,13 @@ class GeminiLiveBackend:
                                 except asyncio.TimeoutError:
                                     break
 
-                    await ws.send(json.dumps(payload))
+                    payload_str = json.dumps(payload)
+                    await ws.send(payload_str)
                     self._sent_turn_count = len(turns)
                     self._history_prefix_hash = self._turns_hash(turns)
+                    self._ws_sent_chars += len(payload_str)
+                    if "toolResponse" in payload:
+                        self._ws_tool_turns += 1
 
                     while True:
                         remain_turn = turn_deadline - time.monotonic()
@@ -642,10 +727,11 @@ class GeminiLiveBackend:
                                     if attempt == 0 and not received_output and _is_corrupted_audio_fallback(raw_fallback):
                                         print(
                                             f"[live-backend] corrupted/truncated audio fallback detected "
-                                            f"(chars={len(raw_fallback)}) -> retrying fresh WS",
+                                            f"(chars={len(raw_fallback)}) -> recovery handoff (no-think, compacted WS)",
                                             flush=True,
                                         )
                                         await self.close()
+                                        recovery_mode = True
                                         retry_fresh = True
                                         break
                                     # H-5 対策: 音声フォールバックでも <think>...</think> を必ず分離する
