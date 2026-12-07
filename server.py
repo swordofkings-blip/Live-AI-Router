@@ -30,7 +30,12 @@ from anthropic_backend import call_anthropic
 from api_key_store import get_api_key
 from decision_router import decide_route
 from gemini_image_backend import call_gemini_image
-from irodori_say import is_background_request, process_say_output, say_system_instruction
+from irodori_say import (
+    is_background_request,
+    process_say_output,
+    say_system_instruction,
+    speak_and_format_say,
+)
 from live_backend import GeminiLiveBackend
 from local_pii_guard import check_pii_locally
 from openai_backend import call_openai_compat
@@ -466,11 +471,13 @@ async def _execute_backend(
     reasoning_effort: str | None,
     router_hint: str,
     say_inst: str,
-) -> tuple[list[str], list[str], list[dict[str, Any]], str, str]:
-    """指定バックエンドを実行し (content_parts, reasoning_parts, tool_calls, finish_reason, served_model) を返す。"""
+    enable_say: bool = False,
+) -> tuple[list[str], list[str], list[str], list[dict[str, Any]], str, str]:
+    """指定バックエンドを実行し (content_parts, reasoning_parts, say_parts, tool_calls, finish_reason, served_model) を返す。"""
     backend_type = str(backend_cfg.get("type") or "gemini_live")
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
+    say_parts: list[str] = []
     out_tool_calls: list[dict[str, Any]] = []
     finish_reason = "stop"
     served_model = str(backend_cfg.get("model") or backend_name)
@@ -491,12 +498,15 @@ async def _execute_backend(
             reasoning_effort=reasoning_effort,
             router_hint=router_hint,
             say_instruction=say_inst,
+            enable_say=enable_say,
         ):
             etype = ev.get("type")
             if etype == "reasoning":
                 reasoning_parts.append(str(ev.get("text") or ""))
             elif etype == "text":
                 content_parts.append(str(ev.get("text") or ""))
+            elif etype == "say":
+                say_parts.append(str(ev.get("text") or ""))
             elif etype == "tool_calls":
                 out_tool_calls = ev.get("tool_calls") or []
                 finish_reason = "tool_calls"
@@ -533,7 +543,7 @@ async def _execute_backend(
     else:
         raise RuntimeError(f"Unsupported backend type: {backend_type}")
 
-    return content_parts, reasoning_parts, out_tool_calls, finish_reason, served_model
+    return content_parts, reasoning_parts, say_parts, out_tool_calls, finish_reason, served_model
 
 
 @app.post("/v1/chat/completions")
@@ -605,8 +615,9 @@ async def chat_completions(request: Request):
     router_hint = decision.hint_line if decision else ""
 
     backend_cfg = backends_cfg[chosen_name]
+    enable_say = bool(tts_cfg.get("enabled", False)) and not is_bg
     say_parts = [_local_ui_system_instruction(cfg)]
-    if not is_bg:
+    if enable_say:
         s_inst = say_system_instruction(tts_cfg)
         if s_inst:
             say_parts.append(s_inst)
@@ -617,8 +628,16 @@ async def chat_completions(request: Request):
     # ------------------------------------------------------------------
     fallback_notice = ""
     try:
-        content_parts, reasoning_parts, out_tool_calls, finish_reason, served_model = await _execute_backend(
-            cfg, chosen_name, backend_cfg, tagged_messages, tools, reasoning_effort, router_hint, say_inst
+        content_parts, reasoning_parts, explicit_say_parts, out_tool_calls, finish_reason, served_model = await _execute_backend(
+            cfg,
+            chosen_name,
+            backend_cfg,
+            tagged_messages,
+            tools,
+            reasoning_effort,
+            router_hint,
+            say_inst,
+            enable_say=enable_say,
         )
     except Exception as first_exc:
         safe_first = _redact_secret_text(str(first_exc), google_key)
@@ -635,7 +654,7 @@ async def chat_completions(request: Request):
             flush=True,
         )
         try:
-            content_parts, reasoning_parts, out_tool_calls, finish_reason, served_model = await _execute_backend(
+            content_parts, reasoning_parts, explicit_say_parts, out_tool_calls, finish_reason, served_model = await _execute_backend(
                 cfg,
                 default_backend,
                 backends_cfg[default_backend],
@@ -644,6 +663,7 @@ async def chat_completions(request: Request):
                 reasoning_effort,
                 router_hint,
                 say_inst,
+                enable_say=enable_say,
             )
             fallback_notice = f"> ⚠️ `{chosen_name}` が応答しなかったため `{default_backend}` へ自動フォールバックしました"
         except Exception as second_exc:
@@ -666,12 +686,16 @@ async def chat_completions(request: Request):
             print(f"[secure-tags] decrypted_for_tool_calls={expanded_tags}", flush=True)
 
     # ------------------------------------------------------------------
-    # Stage 5: Irodori-TTS (<say>) 処理（オン／オフ切替）＋保護バッジ付与
+    # Stage 5: Irodori-TTS (<say> / 構造化 say) 処理（オン／オフ切替）＋保護バッジ付与
     # ------------------------------------------------------------------
     final_content = "".join(content_parts).strip()
     final_reasoning = "\n\n".join(p for p in reasoning_parts if p).strip()
+    explicit_say = " ".join(p for p in explicit_say_parts if p).strip()
     if final_content and not out_tool_calls:
-        final_content = process_say_output(final_content, tts_cfg, suppress_speech=is_bg)
+        if explicit_say:
+            final_content = speak_and_format_say(final_content, explicit_say, tts_cfg, suppress_speech=is_bg)
+        else:
+            final_content = process_say_output(final_content, tts_cfg, suppress_speech=is_bg)
         if current_turn_tags and st_cfg.get("show_replaced_badge", True):
             tags_str = "・".join(current_turn_tags)
             badge = f"> 🛡️ {tags_str}が含まれていたので置き換えておきました"

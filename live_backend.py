@@ -19,6 +19,13 @@ from typing import Any, AsyncIterator
 
 import websockets
 
+from tool_state_guard import (
+    MAX_FAILURE_BOUNCES,
+    TaskToolState,
+    analyze_task_tool_state,
+    evaluate_reply_gate,
+)
+
 GEMINI_WS_BASE = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -42,7 +49,8 @@ VIRTUAL_REPLY_INSTRUCTION = (
     "[CRITICAL OUTPUT RULE] 複雑な依頼やツール選択では、実ツールを呼ぶ前にまず "
     f"{VIRTUAL_THINK_TOOL} ツールで短く計画を整理してから必要な実ツールを呼び出すこと。"
     f"ユーザーへ最終テキスト回答を返す時は、絶対に音声で読み上げず、必ず先頭の {VIRTUAL_REPLY_TOOL} ツールを呼び出して "
-    "markdown 引数に回答全文（Markdown表・コードブロック・箇条書き等を省略せずそのまま）を出力すること。"
+    "各引数（thought / markdown / say）を役割通りに分離して出力すること。"
+    "markdown 引数にはユーザーへ見せる純粋な日本語Markdown本文のみを書き、思考メモや <think>/<say> タグは一切含めないこと。"
 )
 
 TPM_WAIT_NOTICE = (
@@ -54,6 +62,16 @@ _QUOTA_ERR_KEYWORDS = (
     "1011", "1008", "overloaded", "unavailable", "too many",
 )
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>\s*", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"(```[\s\S]*?```)", re.MULTILINE)
+_ANY_SAY_TAG_RE = re.compile(
+    r'\s*<say(?:\s+voice=["\']?[a-zA-Z0-9_-]+["\']?)?\s*>((?:(?!</?say\b).)*?)</say>\s*',
+    re.DOTALL | re.IGNORECASE,
+)
+_ORPHAN_SAY_TAG_RE = re.compile(r"</?say(?:\s+[^>]*)?>", re.IGNORECASE)
+_LEAKED_PROMPT_ECHO_RE = re.compile(
+    r"^(?:を記述する。\s*)?(?:\s*[-・*]\s*末尾に完了を知らせる短いひとこと[^。\n]*?(?:<say>.*?</say>)?[^。\n]*?(?:で添える。?|添えること。?)\s*)+",
+    re.DOTALL,
+)
 _LEAKED_THINK_MARKERS = (
     "事実と推測の切り分け",
     "ステップごとの論理検証",
@@ -172,17 +190,40 @@ def _convert_tools(
             "required": ["note"],
         },
     }
-    md_desc = (
-        "完全な日本語Markdown回答（回答の最後に必ず1〜2文の短い <say>...</say> 音声通知を添えること）"
-        if require_say
-        else "完全な日本語Markdown回答"
-    )
+    reply_props: dict[str, Any] = {
+        "markdown": {
+            "type": "STRING",
+            "description": (
+                "ユーザーに表示する純粋な日本語Markdown回答全文のみ。"
+                "思考メモ・前提整理・手順の自己言及・<think>/<say>タグは絶対に混ぜないこと。"
+            ),
+        },
+    }
+    if enable_think_tool:
+        reply_props = {
+            "thought": {
+                "type": "STRING",
+                "description": (
+                    "ユーザーには非表示の内部確認メモ（前提確認・ツール実行の成否検証）。"
+                    "markdown には絶対に書かず、必ずこの thought 引数へ書くこと。"
+                ),
+            },
+            **reply_props,
+        }
+    if require_say:
+        reply_props["say"] = {
+            "type": "STRING",
+            "description": (
+                "ユーザーへ声で知らせる短い1〜2文（英単語はカタカナ、絵文字可）。"
+                "ツールが失敗・未完了のまま『完了しました』と言わないこと。発話不要なら空文字。"
+            ),
+        }
     reply_decl: dict[str, Any] = {
         "name": VIRTUAL_REPLY_TOOL,
-        "description": "ユーザーへの最終テキスト回答を出力する。音声で喋らず、回答全文をmarkdown引数で返す。",
+        "description": "ユーザーへの最終テキスト回答を出力する。音声で喋らず、回答を構造化フィールドに分けて返す。",
         "parameters": {
             "type": "OBJECT",
-            "properties": {"markdown": {"type": "STRING", "description": md_desc}},
+            "properties": reply_props,
             "required": ["markdown"],
         },
     }
@@ -200,26 +241,123 @@ def _think_instruction(reasoning_effort: str | None) -> str:
     if val in ("none", "off", "0"):
         return ""
     if val in ("minimal", "low"):
-        return "markdown の先頭に <think>1〜2行の短い事実確認・前提整理</think> を書いてから最終回答を書くこと。"
+        return f"{VIRTUAL_REPLY_TOOL} 呼び出し時は必要な前提確認のみ thought 引数へ書き、markdown 引数には純粋な回答本文だけを書くこと。"
     if val in ("high", "xhigh", "max", "ultra"):
         return (
-            "markdown の先頭に <think>前提整理・事実と推測の切り分け・ステップごとの論理検証・"
-            "反例や注意点の確認</think> を簡潔に箇条書きで書いてから、完全な最終回答を書くこと。"
+            f"{VIRTUAL_REPLY_TOOL} 呼び出し時は thought 引数で前提確認・ツール成否の点検・注意点を簡潔に整理し、"
+            "markdown 引数にはユーザー向けの最終回答本文のみを書くこと（thought の内容を markdown へ混ぜないこと）。"
         )
-    return "markdown の先頭に <think>要点の前提整理と事実確認・構成メモ</think> を簡潔に書いてから最終回答を書くこと。"
+    return (
+        f"{VIRTUAL_REPLY_TOOL} 呼び出し時は thought 引数で前提とツール成否を短く確認し、"
+        "markdown 引数にはユーザー向けの最終回答本文のみを書くこと。"
+    )
 
 
 def _split_think_tag(text: str) -> tuple[str, str]:
+    """
+    @title 防御的 <think> 分離（ネスト・途中閉じ・未閉鎖対応）
+    @description モデルが癖で markdown 内に <think>...</think> を混ぜた場合、
+                 コードブロック外にある最後の </think> までを確実に thought 側へ分離する。
+    """
+    if not text:
+        return "", ""
     thoughts: list[str] = []
+    work = text
 
+    # コードブロック外の最後の </think> を探す（思考途中で </think> を復唱しても本文漏れさせない）
+    last_close: re.Match[str] | None = None
+    for m in re.finditer(r"</think>", work, flags=re.IGNORECASE):
+        if work[: m.start()].count("```") % 2 == 0:
+            last_close = m
+    if last_close is not None:
+        head = work[: last_close.start()]
+        tail = work[last_close.end() :]
+        cleaned_head = re.sub(r"</?think>", "", head, flags=re.IGNORECASE).strip()
+        if cleaned_head:
+            thoughts.append(cleaned_head)
+        work = tail.lstrip()
+
+    # 残存する閉じた <think>...</think> を除去
     def _collect(m: re.Match[str]) -> str:
         t = m.group(1).strip()
         if t:
             thoughts.append(t)
         return ""
 
-    cleaned = _THINK_TAG_RE.sub(_collect, text).strip()
-    return "\n\n".join(thoughts), cleaned
+    work = _THINK_TAG_RE.sub(_collect, work)
+
+    # 先頭に未閉鎖の <think> だけ残っている場合も分離
+    if re.match(r"^\s*<think>", work, flags=re.IGNORECASE):
+        stripped = re.sub(r"^\s*<think>", "", work, count=1, flags=re.IGNORECASE).strip()
+        if stripped:
+            thoughts.append(stripped)
+        work = ""
+
+    return "\n\n".join(thoughts), work.strip()
+
+
+def _sanitize_markdown_and_extract_leaks(
+    raw_markdown: str,
+    explicit_thought: str = "",
+    explicit_say: str = "",
+) -> tuple[str, str, str]:
+    """
+    @title 構造化回答の防御的サニタイズと漏れ回収
+    @description thought / markdown / say を分離しつつ、モデルが markdown 内に誤って書いた
+                 <think>/<say> タグやプロンプト指示のオウム返しをコードブロックを壊さず除去する。
+    @returns (reasoning_text, clean_markdown, final_say)
+    """
+    thought_parts: list[str] = []
+    if explicit_thought and explicit_thought.strip():
+        thought_parts.append(explicit_thought.strip())
+
+    leaked_thought, work = _split_think_tag(raw_markdown or "")
+    if leaked_thought:
+        thought_parts.append(leaked_thought)
+
+    # プロンプト指示のオウム返し（「を記述する。- 末尾に完了を知らせる...」）を先頭から除去
+    work = _LEAKED_PROMPT_ECHO_RE.sub("", work).lstrip()
+
+    # コードブロック外の <say>...</say> をすべて除去し、explicit_say が空なら有効な末尾 <say> だけ回収
+    harvested_say = ""
+    segments = _CODE_FENCE_RE.split(work)
+    cleaned_segments: list[str] = []
+    for seg_idx, seg in enumerate(segments):
+        if seg_idx % 2 == 1:
+            cleaned_segments.append(seg)
+            continue
+
+        def _strip_say(m: re.Match[str]) -> str:
+            nonlocal harvested_say
+            cand = " ".join((m.group(1) or "").split()).strip()
+            # 指示文のプレースホルダ "..." 等は音声として採用しない
+            if cand and cand not in ("...", "…", "・・・"):
+                harvested_say = cand
+            return "\n"
+
+        seg_clean = _ANY_SAY_TAG_RE.sub(_strip_say, seg)
+        seg_clean = _ORPHAN_SAY_TAG_RE.sub("", seg_clean)
+        cleaned_segments.append(seg_clean)
+
+    clean_md = "".join(cleaned_segments)
+    clean_md = re.sub(r"\n{3,}", "\n\n", clean_md).strip()
+    final_say = " ".join((explicit_say or harvested_say).split()).strip()
+    # say 側にも誤ってタグが混入していれば除去
+    final_say = _ORPHAN_SAY_TAG_RE.sub("", re.sub(r"</?think>", "", final_say, flags=re.IGNORECASE)).strip()
+    return "\n\n".join(thought_parts).strip(), clean_md, final_say
+
+
+def _has_bare_think_leak(text: str) -> bool:
+    """タグ無しで思考メモ（前提整理・事実と推測の切り分け等）が本文へ漏れていないか判定する。"""
+    s = (text or "").strip()
+    if not s:
+        return False
+    hits = sum(1 for m in _LEAKED_THINK_MARKERS if m in s)
+    if hits >= 2:
+        return True
+    if re.match(r"^(?:[-・*]\s*)?(?:前提整理|事実と推測の切り分け|ステップごとの論理検証)\s*[:：]", s):
+        return True
+    return False
 
 
 def _build_thinking_config(model_name: str, reasoning_effort: str | None) -> dict[str, Any] | None:
@@ -320,11 +458,13 @@ def _compact_turns(
     turns: list[dict[str, Any]],
     max_turns: int = MAX_RECONNECT_TURNS,
     old_part_chars: int = MAX_OLD_PART_CHARS,
+    state_summary: str = "",
 ) -> list[dict[str, Any]]:
     """
     @title 再接続・セッション引き継ぎ用の履歴圧縮
     @description 長期セッションで履歴が上限を超えた際、先頭の元のユーザー依頼をゴールアンカーとして
                  保持した上で直近 max_turns 件へ圧縮し、古いツール出力を短縮する。
+                 引き継ぎ時は作業状態台帳（作成済みファイル・未解消エラー）も先頭に注入する。
     """
     goal_anchor_text = ""
     if len(turns) > max_turns:
@@ -375,13 +515,18 @@ def _compact_turns(
                     new_parts.append(p)
             out.append({"role": t.get("role", "user"), "parts": new_parts or [{"text": " "}]})
 
+    anchor_blocks: list[str] = []
     if goal_anchor_text:
         first_txt = ""
         if out and out[0].get("role") == "user":
             first_txt = " ".join(str(p.get("text") or "") for p in (out[0].get("parts") or []) if isinstance(p, dict))
         if goal_anchor_text[:60] not in first_txt:
-            out.insert(0, {"role": "user", "parts": [{"text": f"[引き継ぎ・元の依頼]: {goal_anchor_text}"}]})
-            out.insert(1, {"role": "model", "parts": [{"text": "了解しました。元の依頼を引き継いで作業を継続します。"}]})
+            anchor_blocks.append(f"[引き継ぎ・元の依頼]: {goal_anchor_text}")
+    if state_summary:
+        anchor_blocks.append(state_summary)
+    if anchor_blocks:
+        out.insert(0, {"role": "user", "parts": [{"text": "\n\n".join(anchor_blocks)}]})
+        out.insert(1, {"role": "model", "parts": [{"text": "了解しました。作業状態と元の依頼を引き継いで継続します。"}]})
     return out
 
 
@@ -481,33 +626,45 @@ class GeminiLiveBackend:
         reasoning_effort: str | None,
         router_hint: str,
         say_instruction: str,
+        enable_say: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
+        task_state: TaskToolState = analyze_task_tool_state(messages)
         system_text, turns = _convert_messages(messages)
         thinking_cfg = _build_thinking_config(model_name, reasoning_effort)
         non_blocking = bool(thinking_cfg and "thinkingLevel" in thinking_cfg)
         think_enabled_base = str(reasoning_effort or "medium").strip().lower() not in ("none", "off", "0")
+        use_say_field = bool(enable_say or ("VOICE NOTIFY" in say_instruction))
         gen_cfg: dict[str, Any] = {"responseModalities": ["AUDIO"]}
         if thinking_cfg:
             gen_cfg["thinkingConfig"] = thinking_cfg
         model_path = model_name if model_name.startswith("models/") else f"models/{model_name}"
 
         def _build_setup_cfg(recovery_mode: bool) -> dict[str, Any]:
-            # リカバリ引き継ぎ時は <think> 指示・think ツールを外して実行/最終回答に集中させる
+            # リカバリ引き継ぎ時は思考指示・think ツールを外して実行/最終回答に集中させる
             use_think = think_enabled_base and not recovery_mode
             tools_payload = _convert_tools(
                 openai_tools,
                 non_blocking=non_blocking,
                 enable_think_tool=use_think,
-                require_say=("VOICE NOTIFY" in say_instruction),
+                require_say=use_say_field,
             )
             think_guide = "" if recovery_mode else _think_instruction(reasoning_effort)
+            say_guide = (
+                f"[VOICE FIELD] ユーザーへの最終回答時、声で一言知らせる必要がある場合のみ "
+                f"{VIRTUAL_REPLY_TOOL} の say 引数に短い1〜2文（英単語はカタカナ、絵文字可）を書くこと。"
+                "markdown 本文へ <say> タグは書かないこと。不要・失敗時は空文字可。"
+                if use_say_field
+                else ""
+            )
             recovery_rule = (
                 "[RECOVERY HANDOFF] 直前の応答が途中で途切れたため、思考メモや前提整理は一切書かず、"
                 f"直ちに必要な実ツールまたは {VIRTUAL_REPLY_TOOL} ツールを実行して作業を完遂すること。"
                 if recovery_mode
                 else ""
             )
-            rule_parts = [VIRTUAL_REPLY_INSTRUCTION, recovery_rule, think_guide, say_instruction]
+            # Live API へは XML <say> 指示を渡さず、ローカルUI等の補助指示のみ通す
+            extra_sys = re.sub(r"\[VOICE NOTIFY\][^\n]*", "", say_instruction or "").strip()
+            rule_parts = [VIRTUAL_REPLY_INSTRUCTION, recovery_rule, think_guide, say_guide, extra_sys]
             active_rule = " ".join(p for p in rule_parts if p).strip()
             full_system = f"{active_rule}\n\n{system_text}\n\n{active_rule}" if system_text else active_rule
             return {
@@ -520,20 +677,22 @@ class GeminiLiveBackend:
 
         if turns and turns[-1].get("role") == "user":
             last_parts = turns[-1].get("parts") or []
-            reminder = f"(注: 追加の実ツールが不要なら音声で喋らず必ず {VIRTUAL_REPLY_TOOL} ツールで最終回答すること)"
             if last_parts and all("functionResponse" in p for p in last_parts):
+                tool_directive = task_state.build_function_response_directive(VIRTUAL_REPLY_TOOL)
                 for p in last_parts:
                     fr = dict(p["functionResponse"])
                     resp_obj = dict(fr.get("response") or {})
-                    resp_obj["_output_rule"] = reminder
+                    resp_obj["_output_rule"] = tool_directive
                     fr["response"] = resp_obj
                     p["functionResponse"] = fr
-            elif last_parts and "text" in last_parts[-1]:
-                suffix = f"\n{router_hint}\n{reminder}" if router_hint else f"\n{reminder}"
-                last_parts[-1] = {"text": last_parts[-1]["text"] + suffix}
             else:
-                last_parts.append({"text": f"{router_hint}\n{reminder}" if router_hint else reminder})
-                turns[-1]["parts"] = last_parts
+                reminder = f"(注: 追加の実ツールが不要なら音声で喋らず必ず {VIRTUAL_REPLY_TOOL} ツールで最終回答すること)"
+                if last_parts and "text" in last_parts[-1]:
+                    suffix = f"\n{router_hint}\n{reminder}" if router_hint else f"\n{reminder}"
+                    last_parts[-1] = {"text": last_parts[-1]["text"] + suffix}
+                else:
+                    last_parts.append({"text": f"{router_hint}\n{reminder}" if router_hint else reminder})
+                    turns[-1]["parts"] = last_parts
 
         recovery_mode = False
         async with self._lock:
@@ -541,10 +700,16 @@ class GeminiLiveBackend:
                 setup_cfg = _build_setup_cfg(recovery_mode=recovery_mode)
                 ws, reconnected = await self._ensure_connected(api_key, setup_cfg, turns)
                 if reconnected:
+                    handoff_summary = task_state.summary_for_handoff()
                     delta_turns = (
-                        _compact_turns(turns, max_turns=RECOVERY_RECONNECT_TURNS, old_part_chars=RECOVERY_OLD_PART_CHARS)
+                        _compact_turns(
+                            turns,
+                            max_turns=RECOVERY_RECONNECT_TURNS,
+                            old_part_chars=RECOVERY_OLD_PART_CHARS,
+                            state_summary=handoff_summary,
+                        )
                         if recovery_mode
-                        else _compact_turns(turns)
+                        else _compact_turns(turns, state_summary=handoff_summary)
                     )
                 else:
                     delta_turns = turns[self._sent_turn_count :]
@@ -577,6 +742,9 @@ class GeminiLiveBackend:
                 awaiting_after_think = False
                 post_think_empty_completes = 0
                 think_steps = 0
+                failure_bounces = 0
+                verify_bounces = 0
+                leak_bounces = 0
                 buffered_out_trans: list[str] = []
                 buffered_model_text: list[str] = []
                 retry_fresh = False
@@ -691,8 +859,75 @@ class GeminiLiveBackend:
                                     return
 
                                 if virtual_calls:
-                                    combined = "\n".join(str((fc.get("args") or {}).get("markdown", "")) for fc in virtual_calls).strip()
-                                    reasoning_text, clean_text = _split_think_tag(combined)
+                                    raw_md = "\n".join(str((fc.get("args") or {}).get("markdown", "")) for fc in virtual_calls).strip()
+                                    raw_th = "\n".join(str((fc.get("args") or {}).get("thought", "")) for fc in virtual_calls).strip()
+                                    raw_say = " ".join(str((fc.get("args") or {}).get("say", "")) for fc in virtual_calls).strip()
+                                    reasoning_text, clean_text, final_say = _sanitize_markdown_and_extract_leaks(
+                                        raw_md, explicit_thought=raw_th, explicit_say=raw_say
+                                    )
+
+                                    # 状態確認ゲート①: 本文にタグ無し思考メモが漏れた場合は WS 内で1回差し戻し
+                                    bounce_msg = ""
+                                    if _has_bare_think_leak(clean_text) and leak_bounces < 1:
+                                        leak_bounces += 1
+                                        bounce_msg = (
+                                            "【出力整形NG】思考メモ（前提整理・事実と推測の切り分け等）が `markdown` に混入しました。"
+                                            "思考メモは `thought` 引数のみに書き、`markdown` 引数にはユーザー向けの最終回答本文だけを入れて再出力してください。"
+                                        )
+                                        print("[live-backend] state-check gate bounce (think_leak)", flush=True)
+                                    else:
+                                        # 状態確認ゲート②: ツール実行台帳との整合性チェック（失敗隠し・未検証コード完了を検出）
+                                        gate = evaluate_reply_gate(
+                                            task_state,
+                                            clean_text,
+                                            final_say,
+                                            failure_bounces=failure_bounces,
+                                            verify_bounces=verify_bounces,
+                                        )
+                                        if gate.action == "bounce_failure":
+                                            failure_bounces += 1
+                                            bounce_msg = gate.feedback
+                                            print(
+                                                f"[live-backend] state-check gate bounce (failure #{failure_bounces})",
+                                                flush=True,
+                                            )
+                                        elif gate.action == "bounce_verify":
+                                            verify_bounces += 1
+                                            bounce_msg = gate.feedback
+                                            print(
+                                                f"[live-backend] state-check gate bounce (verify #{verify_bounces})",
+                                                flush=True,
+                                            )
+                                        else:
+                                            if gate.alert_footer:
+                                                clean_text = f"{clean_text}\n\n{gate.alert_footer}" if clean_text else gate.alert_footer
+                                            if gate.suppress_celebratory_say:
+                                                final_say = ""
+
+                                    if bounce_msg:
+                                        # ユーザーへは出力せず、同一 Live WS 内でツール返却としてフィードバック差し戻し
+                                        bounce_resps = [
+                                            {
+                                                "id": fc.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                                                "name": fc.get("name", VIRTUAL_REPLY_TOOL),
+                                                "response": {
+                                                    "ok": False,
+                                                    "_state_check_failed": True,
+                                                    "_feedback": bounce_msg,
+                                                },
+                                            }
+                                            for fc in (think_calls + virtual_calls)
+                                        ]
+                                        awaiting_after_think = True
+                                        post_think_empty_completes = 0
+                                        while True:
+                                            try:
+                                                await asyncio.wait_for(ws.recv(), timeout=0.05)
+                                            except asyncio.TimeoutError:
+                                                break
+                                        await ws.send(json.dumps({"toolResponse": {"functionResponses": bounce_resps}}))
+                                        continue
+
                                     self._pending_virtual_calls = [
                                         {"id": fc.get("id") or f"call_{uuid.uuid4().hex[:12]}", "name": fc.get("name", VIRTUAL_REPLY_TOOL)}
                                         for fc in (think_calls + virtual_calls)
@@ -701,6 +936,8 @@ class GeminiLiveBackend:
                                         yield {"type": "reasoning", "text": reasoning_text}
                                     if clean_text:
                                         yield {"type": "text", "text": clean_text}
+                                    if final_say and use_say_field:
+                                        yield {"type": "say", "text": final_say}
                                     yield {"type": "done"}
                                     return
 
@@ -724,9 +961,14 @@ class GeminiLiveBackend:
                             if received_final_output or reconnected:
                                 raw_fallback = "".join(buffered_model_text or buffered_out_trans).strip()
                                 if raw_fallback:
-                                    if attempt == 0 and not received_output and _is_corrupted_audio_fallback(raw_fallback):
+                                    fb_gate_fail = bool(
+                                        task_state.unresolved_failures
+                                        and evaluate_reply_gate(task_state, raw_fallback, "").action == "bounce_failure"
+                                    )
+                                    if attempt == 0 and not received_output and (_is_corrupted_audio_fallback(raw_fallback) or fb_gate_fail):
+                                        reason_tag = "false_completion_fallback" if fb_gate_fail else "corrupted_audio_fallback"
                                         print(
-                                            f"[live-backend] corrupted/truncated audio fallback detected "
+                                            f"[live-backend] {reason_tag} detected "
                                             f"(chars={len(raw_fallback)}) -> recovery handoff (no-think, compacted WS)",
                                             flush=True,
                                         )
@@ -734,13 +976,26 @@ class GeminiLiveBackend:
                                         recovery_mode = True
                                         retry_fresh = True
                                         break
-                                    # H-5 対策: 音声フォールバックでも <think>...</think> を必ず分離する
-                                    fb_think, fb_clean = _split_think_tag(raw_fallback)
+                                    # H-5 対策＋サニタイズ: 音声フォールバックでも <think>/<say> を確実に分離する
+                                    fb_think, fb_clean, fb_say = _sanitize_markdown_and_extract_leaks(raw_fallback)
+                                    fb_gate = evaluate_reply_gate(
+                                        task_state,
+                                        fb_clean,
+                                        fb_say,
+                                        failure_bounces=MAX_FAILURE_BOUNCES,
+                                        verify_bounces=1,
+                                    )
+                                    if fb_gate.alert_footer:
+                                        fb_clean = f"{fb_clean}\n\n{fb_gate.alert_footer}" if fb_clean else fb_gate.alert_footer
+                                    if fb_gate.suppress_celebratory_say:
+                                        fb_say = ""
                                     received_output = True
                                     if fb_think:
                                         yield {"type": "reasoning", "text": fb_think}
                                     if fb_clean:
                                         yield {"type": "text", "text": fb_clean}
+                                    if fb_say and use_say_field:
+                                        yield {"type": "say", "text": fb_say}
                                 yield {"type": "done"}
                                 return
                     if retry_fresh:
@@ -765,6 +1020,7 @@ class GeminiLiveBackend:
         reasoning_effort: str | None = None,
         router_hint: str = "",
         say_instruction: str = "",
+        enable_say: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         candidates = [primary_model] + [m for m in fallback_models if m != primary_model]
         last_exc: Exception | None = None
@@ -773,7 +1029,14 @@ class GeminiLiveBackend:
             yielded = False
             try:
                 async for ev in self._run_single(
-                    api_key, cand, messages, openai_tools, reasoning_effort, router_hint, say_instruction
+                    api_key,
+                    cand,
+                    messages,
+                    openai_tools,
+                    reasoning_effort,
+                    router_hint,
+                    say_instruction,
+                    enable_say=enable_say,
                 ):
                     yielded = True
                     yield ev
