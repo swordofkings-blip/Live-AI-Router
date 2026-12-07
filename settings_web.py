@@ -17,12 +17,19 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from api_key_store import delete_api_key, list_key_status, set_api_key
-from crypto_store import current_scheme_name
+from crypto_store import atomic_write_json, current_scheme_name
+import ipaddress
 
 
 def _is_loopback(request: Request) -> bool:
-    host = (request.client.host if request.client else "") or ""
-    return host in ("127.0.0.1", "::1", "localhost")
+    host = ((request.client.host if request.client else "") or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
+    except ValueError:
+        return False
 
 
 def _strip_plaintext_keys(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -55,12 +62,15 @@ def create_settings_router(
     async def save_settings_json(request: Request):
         if not _is_loopback(request):
             raise HTTPException(status_code=403, detail="Loopback only")
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="不正な JSON です。")
         if not isinstance(body, dict) or not isinstance(body.get("backends"), dict) or not body["backends"]:
             raise HTTPException(status_code=400, detail="backends が空または不正なフォーマットです。")
         sanitized = _strip_plaintext_keys(body)
         cfg_path = get_config_path()
-        cfg_path.write_text(json.dumps(sanitized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(cfg_path, sanitized)
         load_config()
         print(f"[settings] updated {cfg_path}", flush=True)
         return JSONResponse({"ok": True, "message": "router.json を保存し、即時反映しました。"})
@@ -276,7 +286,7 @@ const setStatus = (msg, ok = true) => {
 };
 
 function escHtml(s) {
-  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function renderKeyBadge(keyId, isGoogleType) {
@@ -477,7 +487,7 @@ async function saveEncryptedKey(keyId, inputId) {
   if (!val) { setStatus('API キーを入力してください。', false); return; }
   const res = await fetch('/internal/api-keys', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Router-Requested-With': '1' },
     body: JSON.stringify({ key_id: kid, api_key: val }),
   });
   const data = await res.json();
@@ -490,7 +500,10 @@ async function saveEncryptedKey(keyId, inputId) {
 async function deleteEncryptedKey(keyId) {
   const kid = (keyId || '').trim();
   if (!kid) return;
-  await fetch('/internal/api-keys/' + encodeURIComponent(kid), { method: 'DELETE' });
+  await fetch('/internal/api-keys/' + encodeURIComponent(kid), {
+    method: 'DELETE',
+    headers: { 'X-Router-Requested-With': '1' },
+  });
   setStatus(`🗑 ${kid} の暗号化 API キーを削除しました。`, true);
   await refreshKeyStatus();
 }
@@ -584,6 +597,10 @@ $('btn_save').addEventListener('click', async () => {
   for (const r of backendRows) {
     const id = (r.id || '').trim();
     if (!id) { setStatus('❌ バックエンド ID が空の行があります。', false); return; }
+    if (Object.prototype.hasOwnProperty.call(newBackends, id)) {
+      setStatus(`❌ バックエンド ID "${id}" が重複しています。`, false);
+      return;
+    }
     const obj = Object.assign({}, r.extra || {}, {
       type: r.type,
       model: (r.model || '').trim(),
@@ -640,7 +657,7 @@ $('btn_save').addEventListener('click', async () => {
 
   const res = await fetch('/internal/settings', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Router-Requested-With': '1' },
     body: JSON.stringify(next),
   });
   const data = await res.json();

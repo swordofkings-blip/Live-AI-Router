@@ -14,12 +14,15 @@ import base64
 import ctypes
 from ctypes import wintypes
 import hashlib
+import json
 import os
+from pathlib import Path
 import platform
 import secrets
 import shutil
 import subprocess
-from typing import Tuple
+import tempfile
+from typing import Any, Tuple
 
 _SYSTEM = platform.system().lower()
 _KEYRING_SERVICE = "secure-ai-router"
@@ -34,12 +37,37 @@ if _SYSTEM == "windows":
     class _DATA_BLOB(ctypes.Structure):
         _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
+    _crypt32 = ctypes.windll.crypt32
+    _kernel32 = ctypes.windll.kernel32
+    _crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    _crypt32.CryptProtectData.restype = wintypes.BOOL
+    _crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    _crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    _kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    _kernel32.LocalFree.restype = wintypes.HLOCAL
+
 
 def _win_dpapi_protect(plain_bytes: bytes) -> bytes:
     buf = ctypes.create_string_buffer(plain_bytes, len(plain_bytes))
     in_blob = _DATA_BLOB(len(plain_bytes), buf)
     out_blob = _DATA_BLOB()
-    ok = ctypes.windll.crypt32.CryptProtectData(
+    ok = _crypt32.CryptProtectData(
         ctypes.byref(in_blob), "secure-ai-router", None, None, None, 0, ctypes.byref(out_blob)
     )
     if not ok:
@@ -47,14 +75,15 @@ def _win_dpapi_protect(plain_bytes: bytes) -> bytes:
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+        if out_blob.pbData:
+            _kernel32.LocalFree(out_blob.pbData)
 
 
 def _win_dpapi_unprotect(enc_bytes: bytes) -> bytes:
     buf = ctypes.create_string_buffer(enc_bytes, len(enc_bytes))
     in_blob = _DATA_BLOB(len(enc_bytes), buf)
     out_blob = _DATA_BLOB()
-    ok = ctypes.windll.crypt32.CryptUnprotectData(
+    ok = _crypt32.CryptUnprotectData(
         ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
     )
     if not ok:
@@ -62,7 +91,32 @@ def _win_dpapi_unprotect(enc_bytes: bytes) -> bytes:
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+        if out_blob.pbData:
+            _kernel32.LocalFree(out_blob.pbData)
+
+
+def atomic_write_json(path: Path, data: Any, restrict_mode: bool = False) -> None:
+    """一時ファイルへ書き出し fsync 後に os.replace で原子的置換する（途中クラッシュによる破損防止）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if restrict_mode:
+            try:
+                os.chmod(tmp_name, 0o600)
+            except Exception:
+                pass
+        os.replace(tmp_name, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except Exception:
+            pass
+        raise
 
 
 # --- macOS Keychain / Linux Secret Service / Headless Passphrase -> Fernet ---
@@ -166,12 +220,12 @@ def decrypt_secret(protected_b64: str, scheme: str = "") -> str:
     try:
         if use_scheme in ("windows-dpapi", "windows-dpapi-current-user") and _SYSTEM == "windows":
             enc = base64.b64decode(protected_b64)
-            return _win_dpapi_unprotect(enc).decode("utf-8", errors="replace").strip()
+            return _win_dpapi_unprotect(enc).decode("utf-8", errors="replace")
         if use_scheme == "fernet-v1":
             from cryptography.fernet import Fernet
 
             key = _get_or_create_unix_fernet_key()
-            return Fernet(key).decrypt(protected_b64.encode("ascii")).decode("utf-8", errors="replace").strip()
+            return Fernet(key).decrypt(protected_b64.encode("ascii")).decode("utf-8", errors="replace")
     except Exception:
         return ""
     return ""

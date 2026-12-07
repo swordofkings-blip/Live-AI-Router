@@ -11,10 +11,13 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import time
+from urllib.parse import urlparse
 import uuid
 from typing import Any, AsyncIterator
 
@@ -43,17 +46,86 @@ GENERATED_DIR = BASE_DIR / "generated"
 app = FastAPI(title="Live AI Router (OpenAI-Compatible)")
 
 
+def _is_loopback_ip(host: str) -> bool:
+    """127.0.0.1 / ::1 / ::ffff:127.0.0.1 / localhost を正しくループバック判定する。"""
+    h = (host or "").strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if ip.is_loopback:
+            return True
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.is_loopback
+    except ValueError:
+        return False
+    return False
+
+
+def _is_loopback_host_header(raw_host: str) -> bool:
+    """Host ヘッダが 127.0.0.1 / localhost / [::1] であることを検証する（DNS Rebinding 対策）。"""
+    h = (raw_host or "").strip().lower()
+    if not h:
+        return False
+    if h.startswith("[::1]"):
+        rest = h[5:]
+        return rest == "" or (rest.startswith(":") and rest[1:].isdigit())
+    name = h.split(":", 1)[0]
+    return name in ("127.0.0.1", "localhost")
+
+
+def _redact_secret_text(text: str, *secrets_to_hide: str) -> str:
+    out = re.sub(r"(key=)[^&\s\"']+", r"\1***", str(text))
+    for s in secrets_to_hide:
+        if s:
+            out = out.replace(s, "***")
+    return out
+
+
 @app.middleware("http")
 async def _enforce_loopback_middleware(request: Request, call_next):
-    """server.loopback_only が有効な場合、127.0.0.1 / ::1 以外からの全アクセスを 403 で拒否する。"""
+    """
+    ループバック制限（IP + Host ヘッダによる DNS Rebinding 対策）と
+    管理 API (/internal/*, /secure-input) への CSRF 検証を適用する。
+    """
     cfg = _load_config()
-    if bool((cfg.get("server") or {}).get("loopback_only", True)):
-        host = (request.client.host if request.client else "") or ""
-        if host not in ("127.0.0.1", "::1", "localhost"):
+    path = request.url.path or ""
+    is_mgmt = path.startswith(("/settings", "/secure-input", "/internal/"))
+    enforce_lb = is_mgmt or bool((cfg.get("server") or {}).get("loopback_only", True))
+
+    if enforce_lb:
+        client_ip = (request.client.host if request.client else "") or ""
+        if not _is_loopback_ip(client_ip):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Access denied: loopback (127.0.0.1) only"},
             )
+        host_hdr = request.headers.get("host", "")
+        if host_hdr and not _is_loopback_host_header(host_hdr):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Access denied: invalid Host header (DNS rebinding protection)"},
+            )
+
+    # C-2 対策: 管理 API の更新系メソッドに対する CSRF / Content-Type / Origin / Sec-Fetch-Site 検証
+    if is_mgmt and request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin", "").strip()
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if origin:
+            parsed = urlparse(origin)
+            if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                return JSONResponse(status_code=403, content={"detail": "CSRF blocked: invalid Origin"})
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            return JSONResponse(status_code=403, content={"detail": "CSRF blocked: cross-site request"})
+        # ブラウザからの更新系リクエストにはカスタムヘッダ (プリフライト強制) を要求する
+        if origin or sec_fetch_site:
+            if request.headers.get("x-router-requested-with") != "1":
+                return JSONResponse(status_code=403, content={"detail": "CSRF blocked: missing X-Router-Requested-With"})
+        if request.method.upper() in ("POST", "PUT", "PATCH"):
+            ct = request.headers.get("content-type", "").lower()
+            if not ct.startswith("application/json"):
+                return JSONResponse(status_code=415, content={"detail": "Content-Type must be application/json"})
+
     return await call_next(request)
 
 
@@ -86,7 +158,11 @@ def _load_config() -> dict[str, Any]:
     mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.is_file() else 0.0
     if _cfg_cache and mtime == _cfg_mtime:
         return _cfg_cache
-    raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.is_file() else {}
+    try:
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.is_file() else {}
+    except Exception as exc:
+        print(f"[router] failed to parse {CONFIG_PATH} ({exc}); keeping previous config", flush=True)
+        return _cfg_cache if _cfg_cache else {}
     _cfg_cache = raw if isinstance(raw, dict) else {}
     _cfg_mtime = mtime
 
@@ -99,12 +175,14 @@ def _load_config() -> dict[str, Any]:
         enable_builtin_patterns=bool(st_cfg.get("enable_builtin_patterns", True)),
     )
 
+    live_cfg = ((_cfg_cache.get("backends") or {}).get("live") or {})
+    max_age = int(live_cfg.get("session_max_age_sec") or 480)
+    ws_timeout = int(live_cfg.get("ws_timeout_sec") or 90)
     if _live_backend is None:
-        live_cfg = ((_cfg_cache.get("backends") or {}).get("live") or {})
-        _live_backend = GeminiLiveBackend(
-            session_max_age_sec=int(live_cfg.get("session_max_age_sec") or 480),
-            ws_timeout_sec=int(live_cfg.get("ws_timeout_sec") or 90),
-        )
+        _live_backend = GeminiLiveBackend(session_max_age_sec=max_age, ws_timeout_sec=ws_timeout)
+    else:
+        _live_backend._session_max_age_sec = max_age
+        _live_backend._ws_timeout_sec = ws_timeout
     return _cfg_cache
 
 
@@ -253,7 +331,11 @@ def _make_response(
             if reasoning:
                 yield _build_sse_chunk(cid, created, model, reasoning=reasoning)
             if tool_calls:
-                yield _build_sse_chunk(cid, created, model, tool_calls=tool_calls)
+                indexed_calls = [
+                    (dict(tc, index=idx) if isinstance(tc, dict) and "index" not in tc else tc)
+                    for idx, tc in enumerate(tool_calls)
+                ]
+                yield _build_sse_chunk(cid, created, model, tool_calls=indexed_calls)
                 yield _build_sse_chunk(cid, created, model, finish_reason="tool_calls")
             else:
                 if content:
@@ -286,25 +368,32 @@ async def root_redirect():
 
 
 async def _probe_http_urls(urls: list[str], timeout_sec: float = 1.2) -> dict[str, Any]:
-    """指定 URL 候補へ軽量 GET を送り、稼働可否と応答時間(ms)を返す。"""
-    t0 = time.perf_counter()
+    """指定 URL 候補 (http/https 限定) へ軽量 GET を送り、稼働可否と応答時間(ms)を返す。"""
     last_err = ""
+    last_ms = 0
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec)) as client:
         for url in urls:
+            if not url.lower().startswith(("http://", "https://")):
+                last_err = "invalid_scheme"
+                continue
+            t0 = time.perf_counter()
             try:
                 resp = await client.get(url)
+                elapsed = int((time.perf_counter() - t0) * 1000)
                 if resp.status_code < 500:
                     return {
                         "reachable": True,
                         "status_code": resp.status_code,
-                        "latency_ms": int((time.perf_counter() - t0) * 1000),
+                        "latency_ms": elapsed,
                     }
                 last_err = f"HTTP {resp.status_code}"
+                last_ms = elapsed
             except Exception as exc:
                 last_err = type(exc).__name__
+                last_ms = int((time.perf_counter() - t0) * 1000)
     return {
         "reachable": False,
-        "latency_ms": int((time.perf_counter() - t0) * 1000),
+        "latency_ms": last_ms,
         "error": last_err or "unreachable",
     }
 
@@ -450,12 +539,16 @@ async def _execute_backend(
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     cfg = _load_config()
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body")
     raw_messages = body.get("messages") or []
     tools = body.get("tools")
     stream = bool(body.get("stream", False))
     req_model = str(body.get("model") or "auto").strip()
     reasoning_effort = body.get("reasoning_effort") or (body.get("reasoning") or {}).get("effort")
+    req_max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
 
     # ------------------------------------------------------------------
     # Stage 1: Python 機械的セキュアタグ化
@@ -463,7 +556,6 @@ async def chat_completions(request: Request):
     st_cfg = cfg.get("secure_tags") or {}
     current_turn_tags: list[str] = []
     if st_cfg.get("enabled", True) and _tagger is not None:
-        # バッジ表示用: 直近ユーザー発話で発動したタグのみ記録（過去ターンの再マスクで毎回出ないようにする）
         if raw_messages and raw_messages[-1].get("role") == "user":
             _, current_turn_tags = _tagger.tag_messages([raw_messages[-1]])
         tagged_messages, applied_tags = _tagger.tag_messages(raw_messages)
@@ -472,15 +564,19 @@ async def chat_completions(request: Request):
     else:
         tagged_messages = raw_messages
 
+    tts_cfg = cfg.get("irodori_tts") or {}
+    is_bg = is_background_request(tagged_messages, tools=tools, stream=stream, max_tokens=req_max_tokens)
+
     # ------------------------------------------------------------------
-    # Stage 2: ローカル OpenJev PII 最終ガード（未マスク個人情報検知で送信中止）
+    # Stage 2: ローカル Qwen3Guard PII 最終ガード（未マスク個人情報検知で送信中止）
     # ------------------------------------------------------------------
-    pii_res = await check_pii_locally(tagged_messages, cfg.get("local_pii_guard") or {})
+    known_tags = _tagger.list_known_tag_names() if _tagger is not None else []
+    pii_res = await check_pii_locally(tagged_messages, cfg.get("local_pii_guard") or {}, known_tags=known_tags)
     if pii_res.blocked:
-        tts_cfg = cfg.get("irodori_tts") or {}
         blocked_text = process_say_output(
             f"{pii_res.reason_ja}\n\n<say>個人情報が含まれていたので、送信しませんでした。</say>",
             tts_cfg,
+            suppress_speech=is_bg,
         )
         return _make_response(stream=stream, model="local-pii-guard", content=blocked_text)
 
@@ -490,7 +586,7 @@ async def chat_completions(request: Request):
     backends_cfg = cfg.get("backends") or {}
     available_backends = list(backends_cfg.keys())
     if not available_backends:
-        raise HTTPException(status_code=500, detail="router.yaml に backends が定義されていません。")
+        raise HTTPException(status_code=500, detail="router.json に backends が定義されていません。")
 
     google_key = _load_google_api_key(cfg)
     router_cfg = cfg.get("decision_router") or {}
@@ -498,26 +594,26 @@ async def chat_completions(request: Request):
     if default_backend not in backends_cfg:
         default_backend = available_backends[0]
 
-    # クライアントが明示的にバックエンド名を指定した場合は尊重、auto / 未一致時は Decisions API 判定
+    # クライアントが明示的にバックエンド名を指定した場合は Decisions API 呼び出しと自動フォールバックを省略
     explicit_backend = req_model if req_model in backends_cfg else ""
-    decision = await decide_route(google_key, tagged_messages, router_cfg, available_backends)
+    decision = (
+        None
+        if explicit_backend
+        else await decide_route(google_key, tagged_messages, router_cfg, available_backends)
+    )
     chosen_name = explicit_backend or (decision.target_backend if decision else default_backend)
     router_hint = decision.hint_line if decision else ""
 
     backend_cfg = backends_cfg[chosen_name]
-    backend_type = str(backend_cfg.get("type") or "gemini_live")
-    tts_cfg = cfg.get("irodori_tts") or {}
-    req_max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
-    is_bg = is_background_request(tagged_messages, tools=tools, stream=stream, max_tokens=req_max_tokens)
-    say_parts = (
-        []
-        if is_bg
-        else [p for p in (_local_ui_system_instruction(cfg), say_system_instruction(tts_cfg)) if p]
-    )
-    say_inst = "\n\n".join(say_parts)
+    say_parts = [_local_ui_system_instruction(cfg)]
+    if not is_bg:
+        s_inst = say_system_instruction(tts_cfg)
+        if s_inst:
+            say_parts.append(s_inst)
+    say_inst = "\n\n".join(p for p in say_parts if p)
 
     # ------------------------------------------------------------------
-    # Stage 4: 選択されたバックエンドの実行（障害時は既定バックエンドへ自動フォールバック）
+    # Stage 4: 選択されたバックエンドの実行（自動振り分け時の障害は既定バックエンドへフォールバック）
     # ------------------------------------------------------------------
     fallback_notice = ""
     try:
@@ -525,15 +621,17 @@ async def chat_completions(request: Request):
             cfg, chosen_name, backend_cfg, tagged_messages, tools, reasoning_effort, router_hint, say_inst
         )
     except Exception as first_exc:
+        safe_first = _redact_secret_text(str(first_exc), google_key)
         can_fallback = (
-            bool(router_cfg.get("fallback_to_default_on_error", True))
+            not explicit_backend
+            and bool(router_cfg.get("fallback_to_default_on_error", True))
             and chosen_name != default_backend
             and default_backend in backends_cfg
         )
         if not can_fallback:
-            raise HTTPException(status_code=502, detail=f"Backend ({chosen_name}) error: {first_exc}") from first_exc
+            raise HTTPException(status_code=502, detail=f"Backend ({chosen_name}) error: {safe_first}") from first_exc
         print(
-            f"[router] backend '{chosen_name}' failed ({first_exc}) -> falling back to '{default_backend}'",
+            f"[router] backend '{chosen_name}' failed ({safe_first}) -> falling back to '{default_backend}'",
             flush=True,
         )
         try:
@@ -549,16 +647,21 @@ async def chat_completions(request: Request):
             )
             fallback_notice = f"> ⚠️ `{chosen_name}` が応答しなかったため `{default_backend}` へ自動フォールバックしました"
         except Exception as second_exc:
+            safe_second = _redact_secret_text(str(second_exc), google_key)
             raise HTTPException(
                 status_code=502,
-                detail=f"Backend ({chosen_name}) failed and fallback ({default_backend}) also failed: {second_exc}",
+                detail=f"Backend ({chosen_name}) failed and fallback ({default_backend}) also failed: {safe_second}",
             ) from second_exc
 
     # ------------------------------------------------------------------
     # Stage 4.5: 許可済みセキュアタグのツール引数ローカル展開（クラウドには実値を出さない）
     # ------------------------------------------------------------------
     if out_tool_calls and st_cfg.get("enabled", True) and st_cfg.get("decrypt_in_tool_calls", True) and _tagger is not None:
-        out_tool_calls, expanded_tags = _tagger.decrypt_tool_calls(out_tool_calls)
+        allowlist = st_cfg.get("decrypt_tool_allowlist")
+        out_tool_calls, expanded_tags = _tagger.decrypt_tool_calls(
+            out_tool_calls,
+            tool_allowlist=allowlist if isinstance(allowlist, list) else None,
+        )
         if expanded_tags:
             print(f"[secure-tags] decrypted_for_tool_calls={expanded_tags}", flush=True)
 

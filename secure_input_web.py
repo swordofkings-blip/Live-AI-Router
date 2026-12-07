@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 from pathlib import Path
 import secrets
@@ -17,7 +18,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from crypto_store import current_scheme_name, encrypt_secret
+from crypto_store import atomic_write_json, current_scheme_name, encrypt_secret
 
 # ワンタイムトークンの有効期限（秒: 5分）と最大同時保持数
 TOKEN_TTL_SEC = 300.0
@@ -27,8 +28,21 @@ _tokens: dict[str, dict[str, Any]] = {}
 
 
 def _is_loopback(request: Request) -> bool:
-    host = (request.client.host if request.client else "") or ""
-    return host in ("127.0.0.1", "::1", "localhost")
+    host = ((request.client.host if request.client else "") or "").strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
+    except ValueError:
+        return False
+
+
+def _evict_if_full() -> None:
+    """M-9 対策: トークン上限超過時は全消去せず最も古い1件のみ追い出す（DoS 防止）。"""
+    while len(_tokens) >= MAX_ACTIVE_TOKENS:
+        oldest = min(_tokens.items(), key=lambda kv: kv[1].get("exp", 0.0))[0]
+        _tokens.pop(oldest, None)
 
 
 def _cleanup_tokens() -> None:
@@ -60,13 +74,12 @@ def _save_encrypted_tag(
 
     entries: list[dict[str, Any]] = []
     if tags_path.is_file():
-        try:
-            doc = json.loads(tags_path.read_text(encoding="utf-8")) or {}
-            for it in doc.get("entries") or []:
-                if isinstance(it, dict) and it.get("tag") != tag_name:
-                    entries.append(it)
-        except Exception:
-            entries = []
+        doc = json.loads(tags_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(doc, dict):
+            raise ValueError("tags.json の形式が不正です。")
+        for it in doc.get("entries") or []:
+            if isinstance(it, dict) and it.get("tag") != tag_name:
+                entries.append(it)
 
     entries.append({
         "type": entry_type if entry_type in ("address", "phone", "literal") else "literal",
@@ -76,7 +89,7 @@ def _save_encrypted_tag(
         "allow_tool_decrypt": bool(allow_tool_decrypt),
     })
     out_doc = {"encryption": current_scheme_name(), "entries": entries}
-    tags_path.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(tags_path, out_doc, restrict_mode=True)
     return scheme
 
 
@@ -97,8 +110,7 @@ def create_secure_input_router(
         if not _is_loopback(request):
             raise HTTPException(status_code=403, detail="Loopback only")
         _cleanup_tokens()
-        if len(_tokens) >= MAX_ACTIVE_TOKENS:
-            _tokens.clear()
+        _evict_if_full()
 
         body = await request.json() if await request.body() else {}
         tag = _normalize_tag(str(body.get("tag") or "<自宅の住所>"))
@@ -136,8 +148,7 @@ def create_secure_input_router(
         _cleanup_tokens()
         # URL 直クリック（token 未指定）時はループバック限定でワンタイムトークンを自動発行して遷移する
         if not token:
-            if len(_tokens) >= MAX_ACTIVE_TOKENS:
-                _tokens.clear()
+            _evict_if_full()
             norm_tag = _normalize_tag(tag or "<パスワード>")
             norm_type = (type or "literal").strip().lower()
             if norm_type not in ("address", "phone", "literal"):
@@ -230,7 +241,7 @@ document.getElementById('f').addEventListener('submit', async e => {{
   const fd = new FormData(e.target);
   const res = await fetch('/secure-input', {{
     method: 'POST',
-    headers: {{ 'Content-Type': 'application/json' }},
+    headers: {{ 'Content-Type': 'application/json', 'X-Router-Requested-With': '1' }},
     body: JSON.stringify({{
       token: fd.get('token'),
       tag: fd.get('tag'),

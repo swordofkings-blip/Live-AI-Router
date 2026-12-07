@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
-import threading
 import urllib.request
 from typing import Any
+
+_SAY_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="router-irodori-say")
 
 # 回答末尾付近の独立した <say>...</say> を抽出（末尾に #prompt: ボタン行や空白が続いても許容）
 _TAIL_SAY_RE = re.compile(
@@ -41,6 +43,19 @@ _BG_PROMPT_MARKERS = (
 _BG_REVIEW_TOOL_NAMES = {"memory", "skill_manage", "skill_view", "skills_list", "rag_memory"}
 
 
+def _msg_text_head(content: Any, limit: int = 600) -> str:
+    if isinstance(content, str):
+        return content[:limit].lower()
+    if isinstance(content, list):
+        parts = [
+            str(it.get("text") or "")
+            for it in content
+            if isinstance(it, dict) and it.get("type") == "text"
+        ]
+        return "\n".join(parts)[:limit].lower()
+    return ""
+
+
 def is_background_request(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
@@ -48,17 +63,14 @@ def is_background_request(
     max_tokens: int | None = None,
 ) -> bool:
     """メモリ振り返り・タイトル生成・要約などの裏処理リクエストかどうかを構造＋文言で判定する。"""
-    # 1. 非ストリーミング＋ツールなし（タイトル生成・要約・分類などの補助呼び出し）
-    if not stream and not tools:
-        return True
-    # 2. 極端に小さい max_tokens（タイトル・ラベル生成など）
+    # 1. 極端に小さい max_tokens（タイトル・ラベル生成など）
     if max_tokens is not None:
         try:
             if 0 < int(max_tokens) <= 256:
                 return True
         except Exception:
             pass
-    # 3. ツールが記憶・スキル管理系のみに制限されている場合（Hermes background_review フォーク）
+    # 2. ツールが記憶・スキル管理系のみに制限されている場合（Hermes background_review フォーク）
     if tools:
         tool_names: set[str] = set()
         for t in tools:
@@ -72,15 +84,17 @@ def is_background_request(
 
     if not messages:
         return False
-    # 4. 直近の user メッセージおよび system メッセージ先頭のキーワード確認
+    # 3. 直近の user メッセージおよび system メッセージ先頭のキーワード確認（str / list 両対応）
     check_texts: list[str] = []
-    if messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
-        check_texts.append(messages[0]["content"][:600].lower())
+    if messages[0].get("role") == "system":
+        s_txt = _msg_text_head(messages[0].get("content"))
+        if s_txt:
+            check_texts.append(s_txt)
     for m in reversed(messages):
         if m.get("role") == "user":
-            c = m.get("content")
-            if isinstance(c, str):
-                check_texts.append(c[:600].lower())
+            u_txt = _msg_text_head(m.get("content"))
+            if u_txt:
+                check_texts.append(u_txt)
             break
     joined = "\n".join(check_texts)
     return any(marker in joined for marker in _BG_PROMPT_MARKERS)
@@ -135,7 +149,7 @@ def process_say_output(text: str, cfg: dict[str, Any], suppress_speech: bool = F
     say_url = str(cfg.get("say_url") or "http://127.0.0.1:18081/say")
     timeout_sec = float(cfg.get("timeout_sec") or 2.0)
 
-    if spoken:
+    if spoken and say_url.lower().startswith(("http://", "https://")):
         clipped = spoken[:MAX_SAY_CHARS] + ("。" if len(spoken) > MAX_SAY_CHARS else "")
 
         def _worker() -> None:
@@ -152,7 +166,7 @@ def process_say_output(text: str, cfg: dict[str, Any], suppress_speech: bool = F
             except Exception as exc:
                 print(f"[irodori-say] skip ({exc})", flush=True)
 
-        threading.Thread(target=_worker, name="router-irodori-say", daemon=True).start()
+        _SAY_EXECUTOR.submit(_worker)
 
     if spoken and cfg.get("show_spoken_quote", True):
         return f"{body}\n\n> 🔊 {spoken}" if body else f"> 🔊 {spoken}"

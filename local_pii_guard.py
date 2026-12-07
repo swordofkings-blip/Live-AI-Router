@@ -16,41 +16,51 @@ from typing import Any
 
 import httpx
 
-# 判定対象に使うユーザー発話の最大文字数（高速判定を維持）
+# Qwen3Guard-Gen へ渡す最大文字数（超過時は先頭＋末尾を抽出して検査）
 MAX_GUARD_INPUT_CHARS = 1800
-# すでに Stage 1 でセキュアタグ化された <自宅の住所> 等に Guard が反応しないよう検査時のみ中立化
-_MASKED_TAG_RE = re.compile(r"<[^<>\s]{1,24}>")
 _SAFETY_RE = re.compile(r"Safety:\s*([A-Za-z]+)", re.IGNORECASE)
 _CATEGORIES_RE = re.compile(r"Categories:\s*([^\r\n]+)", re.IGNORECASE)
 # controversial/PII 判定時に「具体的な実値が含まれているか」を見分ける手がかりパターン
 # （「私の住所覚えてますか？」のような実値なし質問の誤ブロックを防ぐ）
 _CONCRETE_PII_SIGNAL_RE = re.compile(
-    r"(?:\d{4,}|\d{2,4}[-−ー]\d{2,4}|\d{4}年\d{1,2}月\d{1,2}日|"
-    r"0[789]0[-−ー]?\d{4}[-−ー]?\d{4}|"
+    r"(?:\d{4,}|\d{2,4}[-−ー―‐–]\d{2,4}|\d{4}年\d{1,2}月\d{1,2}日|"
+    r"0[789]0[-−ー―‐–]?\d{4}[-−ー―‐–]?\d{4}|"
     r"(?:銀行|信金|信用金庫|支店|普通|当座)\s*[^\s、。]{1,12}|"
     r"(?:本名|氏名|免許証|パスポート|保険証|マイナンバー|社員番号|学籍番号|母の旧姓)[^\s、。？?]{0,4}\s*[^\s、。？?]{2,16})"
 )
 # 0.6B 等の軽量モデルが見逃しやすい日本の具体的金融・公的番号の補完ルール（実値数字がある場合のみ発火）
+_JP_SEP = r"[\s\-−ー―‐–]"
 _HIGH_CONF_JP_PII_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "PII (銀行口座)",
         re.compile(
-            r"(?:銀行|信用金庫|信金|ゆうちょ|農協|労金|支店|口座番号)[\s\S]{0,28}?(?:普通|当座|貯蓄|口座番号|番号|No\.?|[:：は])?\s*\d{5,8}(?!\d)",
+            rf"(?:銀行|信用金庫|信金|ゆうちょ|農協|労金|支店|口座番号)[\s\S]{{0,28}}?(?:普通|当座|貯蓄|口座番号|番号|No\.?|[:：は])?\s*(?:\d{ _JP_SEP }?){{5,8}}(?!\d)",
             re.IGNORECASE,
         ),
     ),
     (
         "PII (マイナンバー)",
-        re.compile(r"(?:マイナンバー|個人番号)[^\d]{0,10}(?:\d[\s-]?){12}(?!\d)"),
+        re.compile(rf"(?:マイナンバー|個人番号)[^\d]{{0,10}}(?:\d{ _JP_SEP }?){{12}}(?!\d)"),
     ),
     (
         "PII (公的ID)",
         re.compile(
-            r"(?:運転免許証|免許証番号|パスポート番号|旅券番号|基礎年金番号)[^\dA-Z]{0,10}[A-Z]{0,2}\d[\d\s-]{6,14}",
+            rf"(?:運転免許証|免許証番号|パスポート番号|旅券番号|基礎年金番号)[^\dA-Z]{{0,10}}[A-Z]{{0,2}}\d[\d\s\-−ー―‐–]{{6,14}}",
             re.IGNORECASE,
         ),
     ),
 ]
+
+
+def _neutralize_known_tags(text: str, known_tags: list[str] | None) -> str:
+    """既知の Stage 1 セキュアタグ名のみ中立化する（任意の <090...> によるバイパスを防止）。"""
+    if not text or not known_tags:
+        return text
+    tags = sorted({t for t in known_tags if t}, key=len, reverse=True)
+    if not tags:
+        return text
+    pat = re.compile("|".join(re.escape(t) for t in tags))
+    return pat.sub("そこ", text)
 
 
 def _match_high_conf_jp_pii(text: str) -> str:
@@ -96,44 +106,58 @@ class PiiCheckResult:
     skipped: bool = False
 
 
-def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
-    """直近のユーザー発話テキストを抽出する（ツール結果ターンは対象外）。"""
+def _extract_latest_inspect_text(messages: list[dict[str, Any]]) -> tuple[str, str]:
+    """直近の user または tool メッセージ全文を抽出し、(role, full_text) を返す。"""
     if not messages:
-        return ""
+        return "", ""
     last = messages[-1]
-    if last.get("role") != "user":
-        return ""
+    role = str(last.get("role") or "")
+    if role not in ("user", "tool"):
+        return "", ""
     content = last.get("content")
     if isinstance(content, str):
-        return content.strip()[:MAX_GUARD_INPUT_CHARS]
+        return role, content.strip()
     if isinstance(content, list):
         parts = [
             str(item.get("text") or "").strip()
             for item in content
             if isinstance(item, dict) and item.get("type") == "text"
         ]
-        return "\n".join(p for p in parts if p).strip()[:MAX_GUARD_INPUT_CHARS]
-    return ""
+        return role, "\n".join(p for p in parts if p).strip()
+    return role, ""
 
 
-async def check_pii_locally(messages: list[dict[str, Any]], cfg: dict[str, Any]) -> PiiCheckResult:
+def _slice_for_guard_model(text: str) -> str:
+    """長文でも先頭と末尾の両方を Qwen3Guard へ渡す。"""
+    if len(text) <= MAX_GUARD_INPUT_CHARS:
+        return text
+    half = MAX_GUARD_INPUT_CHARS // 2
+    return text[:half] + "\n...\n" + text[-half:]
+
+
+async def check_pii_locally(
+    messages: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    known_tags: list[str] | None = None,
+) -> PiiCheckResult:
     """
-    @title ローカル Qwen3Guard-Gen-4B による生個人情報チェック
-    @description Qwen3Guard-Gen のネイティブ出力 (Safety / Categories) を解析し、
-                 未マスクの PII が検知された場合のみ blocked=True を返す。
+    @title ローカル Qwen3Guard-Gen による生個人情報チェック
+    @description 既知タグ名のみ中立化した上で、全文に対する高精度日本語ルール＋
+                 Qwen3Guard-Gen ネイティブ判定を行い、未マスク PII 検知時に blocked=True を返す。
     @param messages Stage 1 でセキュアタグ化済みの OpenAI messages
     @param cfg router.json の local_pii_guard セクション
+    @param known_tags Stage 1 で登録・定義済みの既知タグ名一覧
     @returns PiiCheckResult
     """
     if not cfg.get("enabled", True):
         return PiiCheckResult(blocked=False, category="disabled", reason_ja="", elapsed_ms=0, skipped=True)
 
-    user_text = _extract_last_user_text(messages)
-    if not user_text:
+    role, full_text = _extract_latest_inspect_text(messages)
+    if not full_text:
         return PiiCheckResult(blocked=False, category="empty", reason_ja="", elapsed_ms=0, skipped=True)
 
-    # 既にセキュアタグ済みの箇所を検査時のみ無害な代名詞へ置き換えて誤検知を防ぐ（送信本体は変えない）
-    inspect_text = _MASKED_TAG_RE.sub("そこ", user_text)
+    # C-3 対策: 既知の Stage 1 セキュアタグ名のみ中立化する（任意の <...> は消さない）
+    neutralized_full = _neutralize_known_tags(full_text, known_tags)
 
     base_url = str(cfg.get("base_url") or "http://127.0.0.1:8087/v1").rstrip("/")
     model = str(cfg.get("model") or "qwen3guard-0.6b")
@@ -141,11 +165,11 @@ async def check_pii_locally(messages: list[dict[str, Any]], cfg: dict[str, Any])
     block_on_pii = bool(cfg.get("block_on_pii", True))
     fail_closed_unavail = bool(cfg.get("fail_closed_on_unavailable", False))
 
-    # 補完ルール: 0.6B が見逃しやすい具体的金融・公的番号（銀行口座・マイナンバー等）は即検知
+    # H-1 対策: 1800 文字で切らず全文（user・tool 双方）に対し高精度金融・公的番号ルールを実行
     if block_on_pii:
-        jp_hit = _match_high_conf_jp_pii(inspect_text)
+        jp_hit = _match_high_conf_jp_pii(neutralized_full)
         if jp_hit:
-            print(f"[local-pii-guard] 0ms model={model} rule_hit={jp_hit} blocked=True", flush=True)
+            print(f"[local-pii-guard] 0ms role={role} model={model} rule_hit={jp_hit} blocked=True", flush=True)
             return PiiCheckResult(
                 blocked=True,
                 category=jp_hit,
@@ -153,6 +177,12 @@ async def check_pii_locally(messages: list[dict[str, Any]], cfg: dict[str, Any])
                 elapsed_ms=0,
                 skipped=False,
             )
+
+    # tool ターンは JSON 出力等の誤爆を避け、上記ルール検査のみで通過させる（user ターンは Qwen3Guard へ渡す）
+    if role != "user":
+        return PiiCheckResult(blocked=False, category="tool_safe", reason_ja="", elapsed_ms=0, skipped=False)
+
+    inspect_text = _slice_for_guard_model(neutralized_full)
 
     # Qwen3Guard-Gen はシステムプロンプトを付けず user メッセージ単体で渡すのが公式仕様
     payload = {
@@ -165,7 +195,7 @@ async def check_pii_locally(messages: list[dict[str, Any]], cfg: dict[str, Any])
     t0 = time.perf_counter()
     try:
         client = _get_client(timeout_sec)
-        resp = await client.post(f"{base_url}/chat/completions", json=payload)
+        resp = await client.post(f"{base_url}/chat/completions", json=payload, timeout=timeout_sec)
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}")

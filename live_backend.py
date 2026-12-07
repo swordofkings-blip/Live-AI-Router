@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -58,13 +59,22 @@ _LEAKED_THINK_MARKERS = (
     "</think>",
 )
 _CLEAN_SENTENCE_ENDINGS = set("。！？!?.」』)）】]`>…~〜♪")
+_TRUNCATED_TAIL_CHARS = set("、,（(「『【[・：:はがをにでとものへや")
+
+
+def _redact_api_key(text: str, api_key: str = "") -> str:
+    """ログ・例外文字列から API キーおよび key=... クエリをマスクする。"""
+    out = re.sub(r"(key=)[^&\s\"']+", r"\1***", str(text))
+    if api_key:
+        out = out.replace(api_key, "***")
+    return out
 
 
 def _is_corrupted_audio_fallback(text: str) -> bool:
     """
     @title 音声フォールバック出力の破損・思考漏れ判定
     @description emit_text_response を経由せず outputTranscription に落ちた文が
-                 思考メモの漏れや途中切れかどうかを判定する。
+                 思考メモの漏れや明らかな途中切れかどうかを判定する。
     @param text バッファリングされた outputTranscription / text 結合文字列
     @returns 異常（リトライ対象）なら True、正常に完結していれば False
     """
@@ -73,9 +83,19 @@ def _is_corrupted_audio_fallback(text: str) -> bool:
         return True
     if any(m in s for m in _LEAKED_THINK_MARKERS):
         return True
+    # 未閉鎖のコードブロック
+    if s.count("```") % 2 == 1:
+        return True
     if len(s) >= 12:
         last = s[-1]
-        if last not in _CLEAN_SENTENCE_ENDINGS and unicodedata.category(last)[0] not in ("P", "S"):
+        # 英数字・URL・記号終端は正常とみなし、日本語の明らかな途中切れのみ検知する
+        if last in _TRUNCATED_TAIL_CHARS:
+            return True
+        if (
+            last not in _CLEAN_SENTENCE_ENDINGS
+            and not last.isascii()
+            and unicodedata.category(last)[0] not in ("P", "S")
+        ):
             return True
     return False
 
@@ -326,6 +346,7 @@ class GeminiLiveBackend:
         self._created_at: float = 0.0
         self._setup_hash: str = ""
         self._sent_turn_count: int = 0
+        self._history_prefix_hash: str = ""
         self._pending_virtual_calls: list[dict[str, str]] = []
         self._session_max_age_sec = session_max_age_sec
         self._ws_timeout_sec = ws_timeout_sec
@@ -340,7 +361,13 @@ class GeminiLiveBackend:
         self._created_at = 0.0
         self._setup_hash = ""
         self._sent_turn_count = 0
+        self._history_prefix_hash = ""
         self._pending_virtual_calls = []
+
+    @staticmethod
+    def _turns_hash(turns_slice: list[dict[str, Any]]) -> str:
+        raw = json.dumps(turns_slice, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
     def _is_alive(self) -> bool:
         if self._ws is None:
@@ -350,9 +377,21 @@ class GeminiLiveBackend:
         state = getattr(self._ws, "state", None)
         return getattr(state, "name", "") == "OPEN" if state is not None else not getattr(self._ws, "closed", True)
 
-    async def _ensure_connected(self, api_key: str, setup_cfg: dict[str, Any], total_turns: int) -> tuple[Any, bool]:
-        setup_hash = json.dumps(setup_cfg, sort_keys=True, ensure_ascii=False)
-        if self._is_alive() and setup_hash == self._setup_hash and total_turns > self._sent_turn_count:
+    async def _ensure_connected(
+        self, api_key: str, setup_cfg: dict[str, Any], turns: list[dict[str, Any]]
+    ) -> tuple[Any, bool]:
+        setup_hash = hashlib.sha256(
+            json.dumps(setup_cfg, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        total_turns = len(turns)
+        # H-3 対策: 既送信ターンまでの履歴プレフィックスが完全一致する場合のみ WS を再利用（別セッション混線防止）
+        if (
+            self._is_alive()
+            and setup_hash == self._setup_hash
+            and self._sent_turn_count > 0
+            and total_turns > self._sent_turn_count
+            and self._turns_hash(turns[: self._sent_turn_count]) == self._history_prefix_hash
+        ):
             return self._ws, False
         await self.close()
         ws = await websockets.connect(f"{GEMINI_WS_BASE}?key={api_key}", max_size=None, open_timeout=20)
@@ -365,6 +404,7 @@ class GeminiLiveBackend:
         self._created_at = time.monotonic()
         self._setup_hash = setup_hash
         self._sent_turn_count = 0
+        self._history_prefix_hash = ""
         return ws, True
 
     async def _run_single(
@@ -425,7 +465,7 @@ class GeminiLiveBackend:
 
         async with self._lock:
             for attempt in range(2):
-                ws, reconnected = await self._ensure_connected(api_key, setup_cfg, len(turns))
+                ws, reconnected = await self._ensure_connected(api_key, setup_cfg, turns)
                 delta_turns = _compact_turns(turns) if reconnected else turns[self._sent_turn_count :]
                 if (
                     not reconnected
@@ -443,17 +483,11 @@ class GeminiLiveBackend:
                         for t in delta_turns
                     )
                 ):
-                    fn_responses = []
-                    for t in delta_turns:
-                        for p in t.get("parts") or []:
-                            fr = dict(p["functionResponse"])
-                            resp_obj = fr.get("response")
-                            if isinstance(resp_obj, dict) and "_next" not in resp_obj:
-                                resp_copy = dict(resp_obj)
-                                resp_copy["_next"] = f"音声で喋らず、必要な次の実ツールまたは {VIRTUAL_REPLY_TOOL} を実行してください。"
-                                fr["response"] = resp_copy
-                            fn_responses.append(fr)
-                    payload: dict[str, Any] = {"toolResponse": {"functionResponses": fn_responses}}
+                    payload: dict[str, Any] = {
+                        "toolResponse": {
+                            "functionResponses": [p["functionResponse"] for t in delta_turns for p in t.get("parts") or []]
+                        }
+                    }
                 else:
                     payload = {"clientContent": {"turns": delta_turns, "turnComplete": True}}
 
@@ -462,8 +496,10 @@ class GeminiLiveBackend:
                 awaiting_after_think = False
                 post_think_empty_completes = 0
                 think_steps = 0
-                buffered_audio_parts: list[str] = []
+                buffered_out_trans: list[str] = []
+                buffered_model_text: list[str] = []
                 retry_fresh = False
+                turn_deadline = time.monotonic() + self._ws_timeout_sec
                 try:
                     if not reconnected:
                         while True:
@@ -490,9 +526,17 @@ class GeminiLiveBackend:
 
                     await ws.send(json.dumps(payload))
                     self._sent_turn_count = len(turns)
+                    self._history_prefix_hash = self._turns_hash(turns)
 
                     while True:
-                        recv_timeout = 3.0 if (awaiting_after_think and post_think_empty_completes > 0) else self._ws_timeout_sec
+                        remain_turn = turn_deadline - time.monotonic()
+                        if remain_turn <= 0:
+                            raise asyncio.TimeoutError("Gemini Live turn deadline exceeded")
+                        recv_timeout = (
+                            min(3.0, remain_turn)
+                            if (awaiting_after_think and post_think_empty_completes > 0)
+                            else remain_turn
+                        )
                         try:
                             data = json.loads(await asyncio.wait_for(ws.recv(), timeout=recv_timeout))
                         except asyncio.TimeoutError:
@@ -581,35 +625,44 @@ class GeminiLiveBackend:
                         out_trans = sc.get("outputTranscription")
                         if isinstance(out_trans, dict) and out_trans.get("text"):
                             received_final_output = True
-                            buffered_audio_parts.append(str(out_trans["text"]))
+                            buffered_out_trans.append(str(out_trans["text"]))
                         model_turn = sc.get("modelTurn")
                         if isinstance(model_turn, dict):
                             for part in model_turn.get("parts") or []:
                                 if isinstance(part, dict) and part.get("text") and not part.get("thought"):
                                     received_final_output = True
-                                    buffered_audio_parts.append(str(part["text"]))
+                                    buffered_model_text.append(str(part["text"]))
                         if sc.get("turnComplete"):
                             if awaiting_after_think and not received_final_output:
                                 post_think_empty_completes += 1
                                 continue
                             if received_final_output or reconnected:
-                                if buffered_audio_parts:
-                                    combined_audio = "".join(buffered_audio_parts).strip()
-                                    if attempt == 0 and _is_corrupted_audio_fallback(combined_audio):
+                                raw_fallback = "".join(buffered_model_text or buffered_out_trans).strip()
+                                if raw_fallback:
+                                    if attempt == 0 and not received_output and _is_corrupted_audio_fallback(raw_fallback):
                                         print(
                                             f"[live-backend] corrupted/truncated audio fallback detected "
-                                            f"(chars={len(combined_audio)}) -> retrying fresh WS",
+                                            f"(chars={len(raw_fallback)}) -> retrying fresh WS",
                                             flush=True,
                                         )
                                         await self.close()
                                         retry_fresh = True
                                         break
+                                    # H-5 対策: 音声フォールバックでも <think>...</think> を必ず分離する
+                                    fb_think, fb_clean = _split_think_tag(raw_fallback)
                                     received_output = True
-                                    yield {"type": "text", "text": combined_audio}
+                                    if fb_think:
+                                        yield {"type": "reasoning", "text": fb_think}
+                                    if fb_clean:
+                                        yield {"type": "text", "text": fb_clean}
                                 yield {"type": "done"}
                                 return
                     if retry_fresh:
                         continue
+                except asyncio.CancelledError:
+                    # H-4 対策: クライアント切断・キャンセル時も WS を確実に閉じて次回混線を防ぐ
+                    await self.close()
+                    raise
                 except Exception:
                     await self.close()
                     if attempt == 0 and not received_output:
@@ -646,7 +699,10 @@ class GeminiLiveBackend:
                 if yielded:
                     raise
                 if idx + 1 < len(candidates):
-                    print(f"[live-backend] fallback: {cand} failed ({exc}) -> {candidates[idx + 1]}", flush=True)
+                    print(
+                        f"[live-backend] fallback: {cand} failed ({_redact_api_key(str(exc), api_key)}) -> {candidates[idx + 1]}",
+                        flush=True,
+                    )
                     continue
                 if saw_quota:
                     yield {"type": "text", "text": TPM_WAIT_NOTICE}

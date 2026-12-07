@@ -12,29 +12,26 @@ import os
 from pathlib import Path
 from typing import Any
 
-from crypto_store import current_scheme_name, decrypt_secret, encrypt_secret
+from crypto_store import atomic_write_json, current_scheme_name, decrypt_secret, encrypt_secret
 
 
-def _read_store(store_path: Path) -> dict[str, Any]:
+def _read_store(store_path: Path, strict: bool = False) -> dict[str, Any]:
     if not store_path.is_file():
         return {"encryption": current_scheme_name(), "keys": {}}
     try:
         doc = json.loads(store_path.read_text(encoding="utf-8"))
         if isinstance(doc, dict) and isinstance(doc.get("keys"), dict):
             return doc
+        if strict:
+            raise ValueError(f"{store_path.name} の形式が不正です")
     except Exception:
-        pass
+        if strict:
+            raise
     return {"encryption": current_scheme_name(), "keys": {}}
 
 
 def _write_store(store_path: Path, doc: dict[str, Any]) -> None:
-    store_path.parent.mkdir(parents=True, exist_ok=True)
-    store_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    try:
-        # POSIX 環境では所有者のみ読み書き可能 (0600) に制限する
-        os.chmod(store_path, 0o600)
-    except Exception:
-        pass
+    atomic_write_json(store_path, doc, restrict_mode=True)
 
 
 def set_api_key(store_path: Path, key_id: str, raw_key: str) -> str:
@@ -51,7 +48,7 @@ def set_api_key(store_path: Path, key_id: str, raw_key: str) -> str:
     if not kid or not secret:
         raise ValueError("key_id と api_key は空にできません。")
     scheme, protected_b64 = encrypt_secret(secret)
-    doc = _read_store(store_path)
+    doc = _read_store(store_path, strict=True)
     doc["encryption"] = current_scheme_name()
     keys = doc.setdefault("keys", {})
     keys[kid] = {
@@ -65,7 +62,7 @@ def set_api_key(store_path: Path, key_id: str, raw_key: str) -> str:
 def delete_api_key(store_path: Path, key_id: str) -> bool:
     """指定 key_id の暗号化 API キーを削除する。"""
     kid = key_id.strip()
-    doc = _read_store(store_path)
+    doc = _read_store(store_path, strict=True)
     keys = doc.get("keys") or {}
     if kid not in keys:
         return False

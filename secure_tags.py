@@ -57,8 +57,20 @@ _BUILTIN_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ),
     ("email", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"), "<メールアドレス>"),
     # ※ 住所・郵便番号・電話番号は公的機関や店舗の検索を妨げないよう無差別マスクせず、tags.json 登録分のみ保護する
-    ("win_user_path", re.compile(r"(?i)([A-Za-z]:\\Users\\)([^\\/\s\"']+)"), r"\1<ユーザー名>"),
+    ("win_user_path", re.compile(r"(?i)([A-Za-z]:\\{1,2}Users\\{1,2})([^\\/\s\"']+)"), r"\1<ユーザー名>"),
 ]
+
+# Stage 2 が安全に中立化できる組み込みセキュアタグ名一覧（C-3 バイパス防止用ホワイトリスト）
+BUILTIN_KNOWN_TAGS: tuple[str, ...] = (
+    "<APIキー>",
+    "<AWSアクセスキー>",
+    "<秘密鍵>",
+    "<パスワード>",
+    "<秘密の質問の答え>",
+    "<メールアドレス>",
+    "<ユーザー名>",
+    "<カード番号>",
+)
 
 # 全角数字・全角ハイフン・全角スペース混じりのクレジットカード番号候補も拾う
 _CARD_CANDIDATE_RE = re.compile(r"(?<![0-9０-９])(?:[0-9０-９][-−ー―‐–\s　]?){13,19}(?![0-9０-９])")
@@ -149,7 +161,8 @@ def _compile_address_pattern(raw_address: str) -> re.Pattern[str] | None:
         r"^(?P<pref>(?:東京都|北海道|(?:京都|大阪)府|[^\s、。]{2,3}県))?"
         r"[\s　]*(?P<city>[^\s、。0-9]+?[市区町村郡])?"
         r"[\s　]*(?P<town>[^\s、。0-9]+?)"
-        r"[\s　]*(?P<nums>\d+(?:(?:丁目|番地|番|号|の|[-−ー―‐–])\d+)*)(?:番地|番|号)?$",
+        r"[\s　]*(?P<nums>\d+(?:(?:丁目|番地|番|号|の|[-−ー―‐–])\d+)*)(?:番地|番|号)?"
+        r"(?:[\s　]+(?P<bldg>.+))?$",
         norm,
     )
     if not m:
@@ -300,37 +313,54 @@ class SecureTagger:
             self._custom_patterns = pats
             self._decryptable_tags = decryptable
             self._tags_mtime = mtime
-        except Exception:
-            self._custom_entries = []
-            self._custom_patterns = []
-            self._decryptable_tags = {}
+        except Exception as exc:
+            # 読込失敗時は既存のインメモリ辞書を保持し、カスタム保護が全停止しないようにする
+            print(f"[secure-tags] failed to reload {self.tags_path} ({exc}); keeping previous cache", flush=True)
+
+    def list_known_tag_names(self) -> list[str]:
+        """Stage 1 で使用する既知タグ名（組み込み＋tags.json登録済み）の一覧のみを返す。"""
+        self._reload_custom_tags()
+        names = list(BUILTIN_KNOWN_TAGS)
+        for _, tag in self._custom_entries:
+            if tag not in names:
+                names.append(tag)
+        return names
 
     def list_decryptable_tag_names(self) -> list[str]:
         """ツール実行時に展開許可されているタグ名の一覧のみを返す（実値は絶対に返さない）。"""
         self._reload_custom_tags()
         return list(self._decryptable_tags.keys())
 
-    def decrypt_tool_calls(self, tool_calls: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    def decrypt_tool_calls(
+        self,
+        tool_calls: list[dict[str, Any]],
+        tool_allowlist: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         """
         @title ツール呼び出し引数内の許可済みセキュアタグをローカル実行直前に展開
-        @description allow_tool_decrypt が有効なタグのみ、JSON 構造を壊さず安全に置換する。
+        @description allow_tool_decrypt が有効なタグのみ、1パス正規表現で連鎖展開を防ぎつつ
+                     JSON 構造を壊さず安全に置換する。tool_allowlist が指定されている場合は
+                     一致するツール名のみ展開する。
         @param tool_calls OpenAI 互換の tool_calls 配列
+        @param tool_allowlist 展開を許可するツール名リスト（空または None なら全ツール対象）
         @returns (展開済み tool_calls, 展開されたタグ名一覧)
         """
         self._reload_custom_tags()
         if not tool_calls or not self._decryptable_tags:
             return tool_calls, []
 
+        allowed_tools = {str(t).strip().lower() for t in (tool_allowlist or []) if str(t).strip()}
+        ordered_tags = sorted(self._decryptable_tags.keys(), key=len, reverse=True)
+        tag_union_re = re.compile("|".join(re.escape(t) for t in ordered_tags))
         expanded: list[str] = []
 
         def _replace_str(s: str) -> str:
-            out = s
-            for tag, plain in self._decryptable_tags.items():
-                if tag in out:
-                    out = out.replace(tag, plain)
-                    if tag not in expanded:
-                        expanded.append(tag)
-            return out
+            def _sub(m: re.Match[str]) -> str:
+                t = m.group(0)
+                if t not in expanded:
+                    expanded.append(t)
+                return self._decryptable_tags[t]
+            return tag_union_re.sub(_sub, s)
 
         def _walk_json(obj: Any) -> Any:
             if isinstance(obj, str):
@@ -349,6 +379,10 @@ class SecureTagger:
             cloned = dict(tc)
             fn = cloned.get("function")
             if isinstance(fn, dict):
+                fn_name = str(fn.get("name") or "").strip().lower()
+                if allowed_tools and fn_name not in allowed_tools:
+                    out_calls.append(cloned)
+                    continue
                 fn_copy = dict(fn)
                 raw_args = fn_copy.get("arguments")
                 if isinstance(raw_args, str) and raw_args:
@@ -357,14 +391,15 @@ class SecureTagger:
                         replaced_args = _walk_json(parsed_args)
                         fn_copy["arguments"] = json.dumps(replaced_args, ensure_ascii=False)
                     except Exception:
-                        fn_copy["arguments"] = _replace_str(raw_args)
+                        # JSON パース失敗時は生文字列置換を行わず安全側へ倒す（JSON破壊・インジェクション防止）
+                        print(f"[secure-tags] skip tool decrypt due to non-JSON arguments in {fn_name}", flush=True)
                 elif isinstance(raw_args, dict):
                     fn_copy["arguments"] = _walk_json(raw_args)
                 cloned["function"] = fn_copy
             out_calls.append(cloned)
         return out_calls, expanded
 
-    def tag_text(self, text: str) -> TagResult:
+    def tag_text(self, text: str, _skip_reload: bool = False) -> TagResult:
         """
         @title テキストのセキュアタグ化
         @description カスタム辞書 -> 表記揺れパターン -> 組み込み正規表現 -> カード番号(Luhn) の順で置換する。
@@ -374,7 +409,8 @@ class SecureTagger:
         if not text:
             return TagResult(text="", applied_tags=[])
 
-        self._reload_custom_tags()
+        if not _skip_reload:
+            self._reload_custom_tags()
         out = text
         applied: list[str] = []
 
@@ -411,11 +447,12 @@ class SecureTagger:
 
     def tag_messages(self, messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
         """OpenAI messages 配列全体を再帰的にセキュアタグ化する（画像base64等は除外）。"""
+        self._reload_custom_tags()
         all_tags: list[str] = []
 
         def _walk(obj: Any) -> Any:
             if isinstance(obj, str):
-                res = self.tag_text(obj)
+                res = self.tag_text(obj, _skip_reload=True)
                 all_tags.extend(res.applied_tags)
                 return res.text
             if isinstance(obj, list):
@@ -428,6 +465,13 @@ class SecureTagger:
                     elif k == "url" and isinstance(v, str) and v.startswith("data:"):
                         # data:image/png;base64,... はそのまま維持
                         out_d[k] = v
+                    elif k == "arguments" and isinstance(v, str) and v.lstrip().startswith(("{", "[")):
+                        # JSON エスケープ (\uXXXX や \\) された引数もデコードして確実に再マスクする
+                        try:
+                            parsed = json.loads(v)
+                            out_d[k] = json.dumps(_walk(parsed), ensure_ascii=False)
+                        except Exception:
+                            out_d[k] = _walk(v)
                     else:
                         out_d[k] = _walk(v)
                 return out_d
