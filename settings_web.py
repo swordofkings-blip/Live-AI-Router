@@ -227,6 +227,46 @@ def create_settings_router(
   </div>
 
   <div class="card">
+    <h2>Stage 2.5: Session Buffer（論理セッション維持）</h2>
+    <p class="note">
+      Gemini Live の約8分ごとの物理セッション立て直しをまたいで、訂正（pinned）・作業状態・直近会話・意味検索を自動復元します。Stage 1 タグ化済みテキストのみを専用 SQLite に保持し、Embedding 障害時は fail-open で会話を止めません。
+    </p>
+    <label class="toggle"><input id="sb_enabled" type="checkbox" /> Session Buffer（物理立て直し時の文脈復元）を有効にする</label>
+    <label class="toggle"><input id="sb_embed_enabled" type="checkbox" /> Embedding 意味検索（top5）を有効にする（OFF 時は pinned + 作業状態 + 直近会話のみ）</label>
+    <label class="toggle"><input id="sb_resume_expired" type="checkbox" /> 無活動24時間超過後の再開時に軽量引き継ぎ参考メモ（最大7日保持）を添える</label>
+    <div class="row">
+      <div class="field">
+        <label>第一候補 Embedding モデル (primary_embed_model)</label>
+        <input id="sb_primary_embed" type="text" placeholder="models/gemini-embedding-2" />
+      </div>
+      <div class="field">
+        <label>フォールバック Embedding モデル (fallback_embed_model)</label>
+        <input id="sb_fallback_embed" type="text" placeholder="models/gemini-embedding-001" />
+      </div>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label>復元パケット予算字数 (目安 2400〜4000)</label>
+        <input id="sb_max_chars" type="number" min="1200" max="6000" step="100" />
+      </div>
+      <div class="field">
+        <label>直近原文メッセージ数 (既定 6＝3往復)</label>
+        <input id="sb_recent_turns" type="number" min="2" max="16" step="1" />
+      </div>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label>論理セッション期限（時間・既定 24）</label>
+        <input id="sb_expire_hours" type="number" min="1" max="168" step="1" />
+      </div>
+      <div class="field">
+        <label>フォールバック合流無活動時間（分・既定 30）</label>
+        <input id="sb_fallback_idle" type="number" min="5" max="240" step="5" />
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>Stage 3 &amp; 4: 交通整理ルーター &amp; AI バックエンド</h2>
     <label class="toggle"><input id="dr_enabled" type="checkbox" /> Decisions API ルーターを有効にする（OFF 時は常にデフォルトバックエンドへ送信）</label>
     <label class="toggle"><input id="dr_fallback" type="checkbox" /> 振り分け先バックエンドが障害・応答不能のとき、デフォルトバックエンドへ自動フォールバックする（推奨）</label>
@@ -554,6 +594,17 @@ async function loadAll() {
   $('pii_model').value = pii.model || '';
   $('pii_url').value = pii.base_url || '';
 
+  const sb = currentCfg.session_buffer || {};
+  $('sb_enabled').checked = sb.enabled !== false;
+  $('sb_embed_enabled').checked = sb.embedding_enabled !== false;
+  $('sb_resume_expired').checked = sb.resume_expired_hint !== false;
+  $('sb_primary_embed').value = sb.primary_embed_model || 'models/gemini-embedding-2';
+  $('sb_fallback_embed').value = sb.fallback_embed_model || 'models/gemini-embedding-001';
+  $('sb_max_chars').value = sb.max_restore_chars || 3200;
+  $('sb_recent_turns').value = sb.recent_turns || 6;
+  $('sb_expire_hours').value = sb.expire_hours || 24;
+  $('sb_fallback_idle').value = sb.fallback_idle_minutes || 30;
+
   const dr = currentCfg.decision_router || {};
   $('dr_enabled').checked = dr.enabled !== false;
   $('dr_fallback').checked = dr.fallback_to_default_on_error !== false;
@@ -639,6 +690,17 @@ $('btn_save').addEventListener('click', async () => {
     strict_level: $('pii_strict').value,
     model: $('pii_model').value.trim(),
     base_url: $('pii_url').value.trim(),
+  });
+  next.session_buffer = Object.assign({}, next.session_buffer, {
+    enabled: $('sb_enabled').checked,
+    embedding_enabled: $('sb_embed_enabled').checked,
+    resume_expired_hint: $('sb_resume_expired').checked,
+    primary_embed_model: $('sb_primary_embed').value.trim() || 'models/gemini-embedding-2',
+    fallback_embed_model: $('sb_fallback_embed').value.trim() || 'models/gemini-embedding-001',
+    max_restore_chars: Math.max(1200, Math.min(6000, Number($('sb_max_chars').value) || 3200)),
+    recent_turns: Math.max(2, Math.min(16, Number($('sb_recent_turns').value) || 6)),
+    expire_hours: Math.max(1, Math.min(168, Number($('sb_expire_hours').value) || 24)),
+    fallback_idle_minutes: Math.max(5, Math.min(240, Number($('sb_fallback_idle').value) || 30)),
   });
   next.decision_router = Object.assign({}, next.decision_router, {
     enabled: $('dr_enabled').checked,

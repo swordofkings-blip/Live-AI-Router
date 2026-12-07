@@ -15,8 +15,10 @@ OpenAI 互換（`/v1/chat/completions`）で動作する **5段プライバシ�
    - 登録値は OS 暗号化（Windows DPAPI / macOS Keychain + Fernet / Linux Secret Service + Fernet）で `tags.json` に保存され、ワンタイム入力画面（`/secure-input`）経由で AI やチャット履歴に触れさせず登録できます。
    - **ツール実行時のローカル展開（既定で住所のみ許可）**：許可したタグ（例: `<自宅の住所>`）はツール引数へ渡された直前だけローカルで実値へ展開され、返却されたツール結果は次ターン送信前に自動で再マスクされるため、クラウド AI に実住所を見せずに天気や地図検索ができます（パスワード等は既定で非展開）。
 2. **Stage 2: ローカル PII 最終ガード (`local_pii_guard.py`)**
-   - `Qwen3Guard-Gen-4B` 等をローカル推論サーバー（`:8087`）で動かし、Stage 1 をすり抜けた生の個人情報を検知するとクラウド送信を中止します（厳格度 `balanced` / `strict` 切替可）。
-3. **Stage 3: Google Decisions API 交通整理ルーター (`decision_router.py`)**
+   - `Qwen3Guard-Gen-0.6B` 等をローカル推論サーバー（`:8087`）で動かし、Stage 1 をすり抜けた生の個人情報を検知するとクラウド送信を中止します（厳格度 `balanced` / `strict` 切替可）。
+3. **Stage 2.5: 論理セッション維持バッファ (`session_buffer.py`)**
+   - Gemini Live の約 8 分ごとの物理セッション立て直しやクライアント側リセットをまたいで「論理的に 1 つの会話」を継続します。Stage 1 タグ化済みテキストのみを独立 SQLite（`session_buffer.db`）へ保存し、立て直し時に `pinned`（訂正・決定）→ 作業状態スナップショット → 直近会話 → 非対称 Gemini Embedding 意味検索（`gemini-embedding-2` → `gemini-embedding-001`、`/settings` で変更可）を予算内で復元します。Embedding 障害時は fail-open で継続し、`Hermes-RAG-for-Gemini` とは DB・責務とも完全分離して共存します。
+4. **Stage 3: Google Decisions API 交通整理ルーター (`decision_router.py`)**
    - `gemini-decision-1` を使い、日本語の振り分け条件（`backend_criteria`）に従って発話ごとに最適なバックエンドを自動選択します（判定エラー時はフェイルオープン、振り分け先バックエンド障害時は既定バックエンドへ自動フォールバック）。
    - `GET /health?probe=1` および `/settings` 上部の稼働バーから、Stage 2・Stage 5 等のリアルタイム死活監視が可能です。
 4. **Stage 4: マルチモデルバックエンド**

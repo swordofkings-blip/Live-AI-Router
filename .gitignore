@@ -7,7 +7,10 @@ router.yaml
 .env
 *.env
 
-# 生成物・モデル・キャッシュ
+# 生成物・モデル・キャッシュ・セッションバッファDB
+session_buffer.db
+session_buffer.db-wal
+session_buffer.db-shm
 models/
 generated/
 __pycache__/

@@ -25,6 +25,22 @@
     "strict_level": "balanced",
     "fail_closed_on_unavailable": false
   },
+  "session_buffer": {
+    "enabled": true,
+    "db_file": "session_buffer.db",
+    "embedding_enabled": true,
+    "primary_embed_model": "models/gemini-embedding-2",
+    "fallback_embed_model": "models/gemini-embedding-001",
+    "embed_timeout_sec": 4.0,
+    "max_restore_chars": 3200,
+    "recent_turns": 6,
+    "semantic_top_k": 5,
+    "min_similarity": 0.35,
+    "expire_hours": 24,
+    "archive_retention_days": 7,
+    "fallback_idle_minutes": 30,
+    "resume_expired_hint": true
+  },
   "decision_router": {
     "enabled": true,
     "fallback_to_default_on_error": true,

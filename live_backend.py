@@ -15,7 +15,7 @@ import re
 import time
 import unicodedata
 import uuid
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 import websockets
 
@@ -638,6 +638,7 @@ class GeminiLiveBackend:
         router_hint: str,
         say_instruction: str,
         enable_say: bool = False,
+        restore_packet_provider: Callable[[], str] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         task_state: TaskToolState = analyze_task_tool_state(messages)
         system_text, turns = _convert_messages(messages)
@@ -706,12 +707,26 @@ class GeminiLiveBackend:
                     turns[-1]["parts"] = last_parts
 
         recovery_mode = False
+        cached_ws_restore: str | None = None
         async with self._lock:
             for attempt in range(2):
                 setup_cfg = _build_setup_cfg(recovery_mode=recovery_mode)
                 ws, reconnected = await self._ensure_connected(api_key, setup_cfg, turns)
                 if reconnected:
-                    handoff_summary = task_state.summary_for_handoff()
+                    handoff_parts: list[str] = []
+                    # Stage 2.5 経路 B: Live WS の8分立て直し／予防引き継ぎ／リカバリ再接続時に復元パケットを先頭注入
+                    if restore_packet_provider is not None:
+                        if cached_ws_restore is None:
+                            try:
+                                cached_ws_restore = await asyncio.to_thread(restore_packet_provider)
+                            except Exception:
+                                cached_ws_restore = ""
+                        if cached_ws_restore:
+                            handoff_parts.append(cached_ws_restore)
+                    ts_summary = task_state.summary_for_handoff()
+                    if ts_summary:
+                        handoff_parts.append(ts_summary)
+                    handoff_summary = "\n\n".join(handoff_parts)
                     delta_turns = (
                         _compact_turns(
                             turns,
@@ -1032,6 +1047,7 @@ class GeminiLiveBackend:
         router_hint: str = "",
         say_instruction: str = "",
         enable_say: bool = False,
+        restore_packet_provider: Callable[[], str] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         candidates = [primary_model] + [m for m in fallback_models if m != primary_model]
         last_exc: Exception | None = None
@@ -1048,6 +1064,7 @@ class GeminiLiveBackend:
                     router_hint,
                     say_instruction,
                     enable_say=enable_say,
+                    restore_packet_provider=restore_packet_provider,
                 ):
                     yielded = True
                     yield ev

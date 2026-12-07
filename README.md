@@ -15,8 +15,10 @@ Start the server and open `http://127.0.0.1:8086` to manage encrypted API keys, 
    - Stores registered secrets in `tags.json` using OS-native encryption (Windows DPAPI / macOS Keychain + Fernet / Linux Secret Service + Fernet), with a loopback-only one-time web form (`/secure-input`) so secrets never touch the AI or chat history.
    - **Local tool-call expansion (address-only by default)**: Allowed tags (e.g. `<自宅の住所>`) are decrypted locally right before tool execution and automatically re-masked in tool results on the next turn — enabling weather/map lookups without exposing your real address to cloud models (passwords/secrets stay non-expandable by default).
 2. **Stage 2 — Local PII Final Guard (`local_pii_guard.py`)**
-   - Runs a local guard model (e.g., `Qwen3Guard-Gen-4B` on `:8087`) to catch unmasked raw PII that slipped past Stage 1 and abort cloud transmission (`balanced` / `strict` modes).
-3. **Stage 3 — Google Decisions API Traffic Router (`decision_router.py`)**
+   - Runs a local guard model (e.g., `Qwen3Guard-Gen-0.6B` on `:8087`) to catch unmasked raw PII that slipped past Stage 1 and abort cloud transmission (`balanced` / `strict` modes).
+3. **Stage 2.5 — Logical Session Buffer (`session_buffer.py`)**
+   - Keeps logical conversation continuity across Gemini Live's ~8-minute physical WebSocket rebuilds and client-side session resets without modifying Hermes. Stores only Stage 1 tagged text in an isolated SQLite DB (`session_buffer.db`), injecting a budgeted restore packet (`pinned` corrections/decisions → structured work state → recent turns → asymmetric Gemini Embedding semantic recall with `gemini-embedding-2` → `gemini-embedding-001`, configurable in `/settings`). Fails open when embeddings are disabled or unavailable, and cleanly coexists with `Hermes-RAG-for-Gemini`.
+4. **Stage 3 — Google Decisions API Traffic Router (`decision_router.py`)**
    - Uses `gemini-decision-1` to route each turn to the best backend based on natural-language criteria (`backend_criteria`), failing open on router errors and automatically falling back to the default backend if a routed backend becomes unreachable.
    - Includes active health probing via `GET /health?probe=1` and a live status bar at the top of `/settings`.
 4. **Stage 4 — Multi-Model Backends**

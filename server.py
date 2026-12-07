@@ -19,7 +19,7 @@ import re
 import time
 from urllib.parse import urlparse
 import uuid
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
@@ -41,6 +41,11 @@ from local_pii_guard import check_pii_locally
 from openai_backend import call_openai_compat
 from secure_input_web import create_secure_input_router
 from secure_tags import SecureTagger
+from session_buffer import (
+    SessionBuffer,
+    SessionBufferResult,
+    inject_restore_packet_into_messages,
+)
 from settings_web import create_settings_router
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -150,11 +155,13 @@ _cfg_cache: dict[str, Any] = {}
 _cfg_mtime: float = 0.0
 _tagger: SecureTagger | None = None
 _live_backend: GeminiLiveBackend | None = None
+_session_buffer: SessionBuffer | None = None
+_session_buffer_path: Path | None = None
 
 
 def _load_config() -> dict[str, Any]:
     """router.json が未作成なら router.example.json から初期化し、更新時は自動で再読み込みする。"""
-    global _cfg_cache, _cfg_mtime, _tagger, _live_backend
+    global _cfg_cache, _cfg_mtime, _tagger, _live_backend, _session_buffer, _session_buffer_path
     if not CONFIG_PATH.is_file():
         example = BASE_DIR / "router.example.json"
         if example.is_file():
@@ -188,6 +195,13 @@ def _load_config() -> dict[str, Any]:
     else:
         _live_backend._session_max_age_sec = max_age
         _live_backend._ws_timeout_sec = ws_timeout
+
+    sb_cfg = _cfg_cache.get("session_buffer") or {}
+    sb_rel = str(sb_cfg.get("db_file") or "session_buffer.db")
+    sb_path = Path(sb_rel) if Path(sb_rel).is_absolute() else (BASE_DIR / sb_rel)
+    if _session_buffer is None or _session_buffer_path != sb_path:
+        _session_buffer = SessionBuffer(sb_path)
+        _session_buffer_path = sb_path
     return _cfg_cache
 
 
@@ -417,6 +431,7 @@ async def health(probe: bool = False):
         "secure_tags": bool((cfg.get("secure_tags") or {}).get("enabled", True)),
         "secure_tags_mode": (cfg.get("secure_tags") or {}).get("mode", "one_way"),
         "local_pii_guard": pii_enabled,
+        "session_buffer": bool((cfg.get("session_buffer") or {}).get("enabled", True)),
         "decision_router": bool((cfg.get("decision_router") or {}).get("enabled", True)),
         "backends": backends,
         "irodori_tts": tts_enabled,
@@ -472,6 +487,7 @@ async def _execute_backend(
     router_hint: str,
     say_inst: str,
     enable_say: bool = False,
+    restore_packet_provider: Callable[[], str] | None = None,
 ) -> tuple[list[str], list[str], list[str], list[dict[str, Any]], str, str]:
     """指定バックエンドを実行し (content_parts, reasoning_parts, say_parts, tool_calls, finish_reason, served_model) を返す。"""
     backend_type = str(backend_cfg.get("type") or "gemini_live")
@@ -499,6 +515,7 @@ async def _execute_backend(
             router_hint=router_hint,
             say_instruction=say_inst,
             enable_say=enable_say,
+            restore_packet_provider=restore_packet_provider,
         ):
             etype = ev.get("type")
             if etype == "reasoning":
@@ -590,6 +607,33 @@ async def chat_completions(request: Request):
         )
         return _make_response(stream=stream, model="local-pii-guard", content=blocked_text)
 
+    google_key = _load_google_api_key(cfg)
+
+    # ------------------------------------------------------------------
+    # Stage 2.5: 論理セッション維持バッファ（Stage 1 タグ化済み・Stage 2 通過済みテキストのみ対象、fail-open）
+    # ------------------------------------------------------------------
+    sb_cfg = cfg.get("session_buffer") or {}
+    sb_res = SessionBufferResult()
+    effective_messages = tagged_messages
+    ws_restore_provider: Callable[[], str] | None = None
+    if not is_bg and sb_cfg.get("enabled", True) and _session_buffer is not None:
+        try:
+            sb_res = await asyncio.to_thread(
+                _session_buffer.prepare_turn,
+                tagged_messages,
+                sb_cfg,
+                google_key,
+                headers=dict(request.headers),
+                body=body,
+            )
+            if sb_res.restore_packet:
+                effective_messages = inject_restore_packet_into_messages(tagged_messages, sb_res.restore_packet)
+            else:
+                _sb_ref = _session_buffer
+                ws_restore_provider = lambda: _sb_ref.build_packet_for_ws_reconnect(sb_res, sb_cfg, google_key)
+        except Exception as exc:
+            print(f"[session-buffer] prepare fail-open ({type(exc).__name__})", flush=True)
+
     # ------------------------------------------------------------------
     # Stage 3: Google Decisions API 交通整理ルーター（フェイルオープン）
     # ------------------------------------------------------------------
@@ -598,7 +642,6 @@ async def chat_completions(request: Request):
     if not available_backends:
         raise HTTPException(status_code=500, detail="router.json に backends が定義されていません。")
 
-    google_key = _load_google_api_key(cfg)
     router_cfg = cfg.get("decision_router") or {}
     default_backend = str(router_cfg.get("default_backend") or available_backends[0])
     if default_backend not in backends_cfg:
@@ -632,12 +675,13 @@ async def chat_completions(request: Request):
             cfg,
             chosen_name,
             backend_cfg,
-            tagged_messages,
+            effective_messages,
             tools,
             reasoning_effort,
             router_hint,
             say_inst,
             enable_say=enable_say,
+            restore_packet_provider=ws_restore_provider,
         )
     except Exception as first_exc:
         safe_first = _redact_secret_text(str(first_exc), google_key)
@@ -658,12 +702,13 @@ async def chat_completions(request: Request):
                 cfg,
                 default_backend,
                 backends_cfg[default_backend],
-                tagged_messages,
+                effective_messages,
                 tools,
                 reasoning_effort,
                 router_hint,
                 say_inst,
                 enable_say=enable_say,
+                restore_packet_provider=ws_restore_provider,
             )
             fallback_notice = f"> ⚠️ `{chosen_name}` が応答しなかったため `{default_backend}` へ自動フォールバックしました"
         except Exception as second_exc:
@@ -692,6 +737,22 @@ async def chat_completions(request: Request):
     final_reasoning = "\n\n".join(p for p in reasoning_parts if p).strip()
     explicit_say = " ".join(p for p in explicit_say_parts if p).strip()
     if final_content and not out_tool_calls:
+        # Stage 2.5: 確定した assistant 応答を（必ず Stage 1 タグ化済みの状態で）セッションバッファへ記録
+        if not is_bg and sb_cfg.get("enabled", True) and _session_buffer is not None and sb_res.session_id:
+            try:
+                safe_assistant = final_content
+                if st_cfg.get("enabled", True) and _tagger is not None:
+                    tagged_a, _ = _tagger.tag_messages([{"role": "assistant", "content": final_content}])
+                    safe_assistant = str(tagged_a[0].get("content") or "") if tagged_a else final_content
+                await asyncio.to_thread(
+                    _session_buffer.record_assistant_reply,
+                    sb_res.session_id,
+                    safe_assistant,
+                    sb_cfg,
+                    google_key,
+                )
+            except Exception as exc:
+                print(f"[session-buffer] record fail-open ({type(exc).__name__})", flush=True)
         if explicit_say:
             final_content = speak_and_format_say(final_content, explicit_say, tts_cfg, suppress_speech=is_bg)
         else:
