@@ -41,7 +41,7 @@ MAX_RECONNECT_TURNS = 16  # 通常再接続時に引き継ぐ最大ターン数
 MAX_OLD_PART_CHARS = 300  # 通常再接続時に古いターン本文・ツール結果を圧縮する上限文字数
 MAX_TOOL_RESULT_CHARS = 6000  # 1回の巨大ツール結果（web_extract 等）で Live WS が詰まるのを防ぐ上限文字数
 MAX_WS_TOOL_TURNS = 5  # 同一 Live WS で連続処理するツールターン上限（超過前に新鮮セッションへ予防引き継ぎ）
-MAX_WS_CUMULATIVE_CHARS = 14000  # 同一 Live WS への累計送信文字数上限（超過前に新鮮セッションへ予防引き継ぎ）
+MAX_WS_CUMULATIVE_CHARS = 24000  # 同一 Live WS 再利用中の追加送信累計文字数上限（tool_turns>=2 以降で超過時に予防引き継ぎ）
 RECOVERY_RECONNECT_TURNS = 8  # 途中切れリカバリ再接続時に引き継ぐ最大ターン数（強圧縮）
 RECOVERY_OLD_PART_CHARS = 180  # 途中切れリカバリ再接続時の古いパート圧縮上限文字数
 
@@ -592,10 +592,11 @@ class GeminiLiveBackend:
             json.dumps(setup_cfg, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
         total_turns = len(turns)
-        # 予防的セッション引き継ぎ: 連続ツール回数または累計送信文字数が閾値に達したら壊れる前に新鮮 WS へ張り替え
+        # 予防的セッション引き継ぎ: 連続ツール回数または再利用中の追加累積文字数が閾値に達したら壊れる前に新鮮 WS へ張り替え
+        # 初回接続の履歴送信のみで毎ターン再接続ループに陥らないよう、文字数基準は tool_turns >= 2 を必須とする
         needs_handoff = (
             self._ws_tool_turns >= MAX_WS_TOOL_TURNS
-            or self._ws_sent_chars >= MAX_WS_CUMULATIVE_CHARS
+            or (self._ws_tool_turns >= 2 and self._ws_sent_chars >= MAX_WS_CUMULATIVE_CHARS)
         )
         if needs_handoff and self._ws is not None:
             print(
@@ -714,8 +715,11 @@ class GeminiLiveBackend:
                 ws, reconnected = await self._ensure_connected(api_key, setup_cfg, turns)
                 if reconnected:
                     handoff_parts: list[str] = []
-                    # Stage 2.5 経路 B: Live WS の8分立て直し／予防引き継ぎ／リカバリ再接続時に復元パケットを先頭注入
-                    if restore_packet_provider is not None:
+                    active_max_turns = RECOVERY_RECONNECT_TURNS if recovery_mode else MAX_RECONNECT_TURNS
+                    # Stage 2.5 経路 B: 圧縮で過去ターンが実際に切り詰められる時、またはリカバリ再接続時のみ復元パケットを注入
+                    # （短い会話で全ターンがそのまま delta_turns に収まる場合は重複注入による文脈汚染を防ぐ）
+                    needs_ws_restore = recovery_mode or (len(turns) > active_max_turns)
+                    if restore_packet_provider is not None and needs_ws_restore:
                         if cached_ws_restore is None:
                             try:
                                 cached_ws_restore = await asyncio.to_thread(restore_packet_provider)
@@ -803,7 +807,9 @@ class GeminiLiveBackend:
                     await ws.send(payload_str)
                     self._sent_turn_count = len(turns)
                     self._history_prefix_hash = self._turns_hash(turns)
-                    self._ws_sent_chars += len(payload_str)
+                    # 初回接続の履歴本体ではなく、同一 WS 再利用中の増分送信文字数のみをカウントする
+                    if not reconnected:
+                        self._ws_sent_chars += len(payload_str)
                     if "toolResponse" in payload:
                         self._ws_tool_turns += 1
 

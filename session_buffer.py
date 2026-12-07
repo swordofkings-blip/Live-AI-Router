@@ -55,6 +55,11 @@ ARCHIVED_SUMMARY_MAX_CHARS = 400
 # 1論理セッション内に保持する最大ターン数（長期化による SQLite 肥大化防止）
 MAX_STORED_TURNS_PER_SESSION = 300
 
+# Hermes が memory provider (Hermes-RAG 等) の出力を包む <memory-context>...</memory-context> ブロック
+_MEMORY_CONTEXT_RE = re.compile(
+    r"<memory-context\b[^>]*>[\s\S]*?</memory-context>",
+    re.IGNORECASE,
+)
 # Hermes-RAG-for-Gemini の注入ブロック（保存・pinned判定・Embedding対象から除外する）
 _RAG_BLOCK_RE = re.compile(
     r"\[Recalled Long-Term Memory[^\]]*\][\s\S]*?(?=\n{2,}(?!- \(#)|\Z)",
@@ -169,6 +174,7 @@ def _strip_injected_noise(text: str) -> tuple[str, int, str]:
         return "\n"
 
     work = _SELF_RESTORE_BLOCK_RE.sub("", text)
+    work = _MEMORY_CONTEXT_RE.sub(_collect_rag, work)
     work = _RAG_BLOCK_RE.sub(_collect_rag, work)
     work = _TRAILING_META_QUOTE_RE.sub("", work.rstrip())
     # 長大な @url 添付コンテキストが付いている場合はユーザー発話本体を優先抽出

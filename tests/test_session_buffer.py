@@ -317,6 +317,38 @@ class TestSessionBuffer(unittest.TestCase):
         ]
         self.assertFalse(is_background_request(normal_msgs, tools=[{"type": "function", "function": {"name": "read_file"}}], stream=True, max_tokens=None))
 
+    def test_06_memory_context_tag_stripped_no_false_pin(self) -> None:
+        """Hermes の <memory-context> ブロックが完全に除去され、中の文言で誤 pinned しないこと。"""
+        msg = (
+            "x_thread.pyの実体ファイルは確保したんだったね？\n\n"
+            "<memory-context>\n"
+            "[System note: The following is recalled memory context, NOT new user input.]\n"
+            "[Recalled Long-Term Memory (hermes-rag-for-gemini)]\n"
+            "- (#1 [decision]) 違う、これは古い決定ではなく別案に統一した\n"
+            "</memory-context>"
+        )
+        cfg_no_emb = dict(self.base_cfg, embedding_enabled=False)
+        r = self.sb.prepare_turn(
+            [{"role": "user", "content": msg}],
+            cfg_no_emb,
+            "",
+            headers={"X-Hermes-Session-Id": "sess-memctx"},
+            now_ts=1_700_020_000.0,
+            sync_embed=True,
+        )
+        self.assertGreater(r.rag_chars_present, 50)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            row = conn.execute(
+                "SELECT content, pinned FROM session_turns WHERE session_id = ? LIMIT 1",
+                (r.session_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "x_thread.pyの実体ファイルは確保したんだったね？")
+        self.assertEqual(row[1], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
