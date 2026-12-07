@@ -26,8 +26,9 @@ GEMINI_WS_BASE = (
 VIRTUAL_REPLY_TOOL = "emit_text_response"
 VIRTUAL_THINK_TOOL = "think"
 MAX_THINK_STEPS_PER_TURN = 2  # 1ターン内で think を連続許可する上限（無限ループ防止）
-MAX_TOOL_DESC_CHARS = 180
-MAX_PARAM_DESC_CHARS = 100
+# ツール説明の上限文字数（cronjob_manage や skill_manage 等の多機能ツールの action 一覧が途切れないよう 400 / 200 を確保）
+MAX_TOOL_DESC_CHARS = 400
+MAX_PARAM_DESC_CHARS = 200
 MAX_RECONNECT_TURNS = 16
 MAX_OLD_PART_CHARS = 300
 
