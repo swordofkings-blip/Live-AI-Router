@@ -349,6 +349,89 @@ class TestSessionBuffer(unittest.TestCase):
         self.assertEqual(row[0], "x_thread.pyの実体ファイルは確保したんだったね？")
         self.assertEqual(row[1], 0)
 
+    def test_07_long_text_safety_compact_attached_and_empty_output(self) -> None:
+        """長文 @url 添付の現行タスク保護・Session Buffer 添付保持・空出力捏造ブロック・PIIチャンク分割を検証。"""
+        from decision_router import _extract_last_user_text
+        from local_pii_guard import _chunk_for_guard_model
+        from tool_state_guard import analyze_task_tool_state, evaluate_reply_gate
+
+        # 1. live_backend._compact_turns: 3,000字の現行ユーザー発話＋2ツール後でも末尾カードまで完全保持されること
+        long_attach = (
+            "中身を確認して\n\n--- Attached Context ---\n"
+            + ("Card 01..09 details. " * 120)
+            + "\nCard 10 · FINAL_MARKER_CARD10"
+        )
+        turns = [
+            {"role": "user", "parts": [{"text": "古い質問 " + ("X" * 1600) + " OLD_TAIL_MARKER"}]},
+            {"role": "model", "parts": [{"text": "古い回答"}]},
+            {"role": "user", "parts": [{"text": long_attach}]},
+            {"role": "model", "parts": [{"functionCall": {"id": "c1", "name": "terminal", "args": {"command": "python x_thread.py"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "terminal", "response": {"result": "{\"output\":\"\",\"exit_code\":0}"}}}]},
+        ]
+        comp = _compact_turns(turns)
+        # 現行ユーザー発話（long_attach）は一切切り詰められず Card 10 まで残ること
+        user_texts = [p["text"] for t in comp for p in t.get("parts", []) if "text" in p]
+        self.assertTrue(any("FINAL_MARKER_CARD10" in tx for tx in user_texts), "Current long user attachment was truncated!")
+        # 古いターンも末尾マーカーを保持して先頭＋末尾圧縮され、省略通知が明示されていること
+        self.assertTrue(any("OLD_TAIL_MARKER" in tx and "過去ターン長文省略" in tx for tx in user_texts), "Old turn tail or truncation notice missing!")
+
+        # 1b. _smart_clip_tool_result: 16,000字超過時にツール名・省略字数・推測禁止が明示され tool_state_guard も truncated 検知すること
+        from live_backend import _smart_clip_tool_result
+        from tool_state_guard import parse_tool_result
+        huge_clipped = _smart_clip_tool_result("Z" * 20000, tool_name="web_extract")
+        self.assertIn("長文省略通知", huge_clipped)
+        self.assertIn("web_extract", huge_clipped)
+        self.assertTrue(parse_tool_result("web_extract", huge_clipped).truncated)
+
+        # 2. local_pii_guard._chunk_for_guard_model: 6,000字の中央（3,000字目）が切り捨てられずチャンクに含まれること
+        long_with_mid_pii = ("あ" * 2900) + "【中央PIIマーカー: 090-1234-5678】" + ("い" * 2900) + "\n<memory-context>system</memory-context>"
+        chunks = _chunk_for_guard_model(long_with_mid_pii)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertTrue(any("中央PIIマーカー" in ch for ch in chunks), "Middle of long text was skipped!")
+        self.assertTrue(all("<memory-context>" not in ch for ch in chunks))
+
+        # 3. session_buffer: --- Attached Context --- の要点を保持しつつ、添付内の「違う」では誤 pinned しないこと
+        att_msg = "これ確認して\n\n--- Attached Context ---\nCard 01 · Cron Inbox\n違う意見もある\nCard 10 · END_OF_POST"
+        cfg_no_emb = dict(self.base_cfg, embedding_enabled=False)
+        r_att = self.sb.prepare_turn(
+            [{"role": "user", "content": att_msg}],
+            cfg_no_emb,
+            "",
+            headers={"X-Hermes-Session-Id": "sess-att"},
+            now_ts=1_700_030_000.0,
+            sync_embed=True,
+        )
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            row = conn.execute("SELECT content, pinned FROM session_turns WHERE session_id = ? LIMIT 1", (r_att.session_id,)).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(row)
+        self.assertIn("Card 01", row[0])
+        self.assertEqual(row[1], 0)
+
+        # 4. tool_state_guard: python スクリプトの空出力で「確認しました」と捏造するのをブロック、mkdir は素通り
+        st_empty = analyze_task_tool_state([
+            {"role": "user", "content": "中身を確認して"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "terminal", "arguments": json.dumps({"command": "python E:/llm/hermes/scripts/x_thread.py https://x.com/a/status/1"})}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "terminal", "content": json.dumps({"output": "", "exit_code": 0, "error": None})},
+        ])
+        self.assertTrue(st_empty.last_tool is not None and st_empty.last_tool.empty_output_warning)
+        g_emp = evaluate_reply_gate(st_empty, "ご指定いただいたXの投稿内容を確認しました！UIが絶賛されていました。", "")
+        self.assertEqual(g_emp.action, "bounce_verify")
+
+        st_mkdir = analyze_task_tool_state([
+            {"role": "user", "content": "フォルダ作って"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "terminal", "arguments": json.dumps({"command": "mkdir -p /tmp/demo"})}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "terminal", "content": json.dumps({"output": "", "exit_code": 0, "error": None})},
+        ])
+        self.assertFalse(st_mkdir.last_tool.empty_output_warning)
+        self.assertEqual(evaluate_reply_gate(st_mkdir, "フォルダを作成しました。", "").action, "approve")
+
+        # 5. decision_router: <memory-context> が除去されること
+        routed = _extract_last_user_text([{"role": "user", "content": "天気教えて\n<memory-context>古い記憶</memory-context>"}])
+        self.assertEqual(routed, "天気教えて")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

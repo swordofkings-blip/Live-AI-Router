@@ -38,12 +38,12 @@ MAX_THINK_STEPS_PER_TURN = 2  # 1ターン内で think を連続許可する上�
 MAX_TOOL_DESC_CHARS = 0
 MAX_PARAM_DESC_CHARS = 0
 MAX_RECONNECT_TURNS = 16  # 通常再接続時に引き継ぐ最大ターン数
-MAX_OLD_PART_CHARS = 300  # 通常再接続時に古いターン本文・ツール結果を圧縮する上限文字数
-MAX_TOOL_RESULT_CHARS = 6000  # 1回の巨大ツール結果（web_extract 等）で Live WS が詰まるのを防ぐ上限文字数
+MAX_OLD_PART_CHARS = 1200  # 通常再接続時に「過去タスク」の古い本文・ツール結果を先頭末尾保持で圧縮する上限文字数
+MAX_TOOL_RESULT_CHARS = 16000  # 1回の巨大ツール結果で Live WS が詰まるのを防ぐ上限文字数（中規模コード全文を収めるため 16K）
 MAX_WS_TOOL_TURNS = 5  # 同一 Live WS で連続処理するツールターン上限（超過前に新鮮セッションへ予防引き継ぎ）
-MAX_WS_CUMULATIVE_CHARS = 24000  # 同一 Live WS 再利用中の追加送信累計文字数上限（tool_turns>=2 以降で超過時に予防引き継ぎ）
+MAX_WS_CUMULATIVE_CHARS = 48000  # 同一 Live WS 再利用中の追加送信累計文字数上限（tool_turns>=2 以降で超過時に予防引き継ぎ）
 RECOVERY_RECONNECT_TURNS = 8  # 途中切れリカバリ再接続時に引き継ぐ最大ターン数（強圧縮）
-RECOVERY_OLD_PART_CHARS = 180  # 途中切れリカバリ再接続時の古いパート圧縮上限文字数
+RECOVERY_OLD_PART_CHARS = 600  # 途中切れリカバリ再接続時の過去パート圧縮上限文字数
 
 VIRTUAL_REPLY_INSTRUCTION = (
     "[CRITICAL OUTPUT RULE] 複雑な依頼やツール選択では、実ツールを呼ぶ前にまず "
@@ -407,14 +407,20 @@ def _extract_parts(content: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _smart_clip_tool_result(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
-    """巨大なツール出力（web_extract 等）を先頭60%＋末尾40%にスマート圧縮し Live WS の詰まりを防ぐ。"""
+def _smart_clip_tool_result(text: str, limit: int = MAX_TOOL_RESULT_CHARS, tool_name: str = "") -> str:
+    """巨大なツール出力（web_extract 等）を先頭60%＋末尾40%に圧縮し、省略箇所と推測禁止を明示する。"""
     if not text or len(text) <= limit:
         return text
     head = int(limit * 0.6)
     tail = max(200, limit - head)
     omitted = len(text) - head - tail
-    return f"{text[:head]}\n...[中略: {omitted}文字省略]...\n{text[-tail:]}"
+    label = f"ツール `{tool_name}` の出力" if tool_name else "このツール出力"
+    notice = (
+        f"\n\n【⚠️ 長文省略通知: {label}は全{len(text)}文字のうち中央{omitted}文字が上限({limit}字)超過のため省略されました。"
+        "省略部分を推測で補完して回答することは禁止です。必要なら範囲指定（read_file の offset/limit 等）で読み直すか、"
+        f"「{label}が長すぎて中央{omitted}文字が読めなかった」とユーザーへ正直に伝えてください。】\n\n"
+    )
+    return f"{text[:head]}{notice}{text[-tail:]}"
 
 
 def _convert_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
@@ -457,7 +463,7 @@ def _convert_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[st
         elif role == "tool":
             tc_id = msg.get("tool_call_id", "")
             fn_name = msg.get("name") or id_to_name.get(tc_id, "tool")
-            clipped_res = _smart_clip_tool_result(_extract_text(msg.get("content")))
+            clipped_res = _smart_clip_tool_result(_extract_text(msg.get("content")), tool_name=fn_name)
             turns.append({
                 "role": "user",
                 "parts": [{"functionResponse": {"id": tc_id, "name": fn_name, "response": {"result": clipped_res}}}],
@@ -503,7 +509,14 @@ def _compact_turns(
     if len(turns) <= 2:
         out = list(turns)
     else:
-        cutoff = len(turns) - 2
+        # 現在進行中タスクの起点となる「直近の通常ユーザー発話（@url 添付や長文依頼を含む）」から末尾までは一切切り詰めない
+        last_user_idx = len(turns) - 2
+        for idx in range(len(turns) - 1, -1, -1):
+            parts = turns[idx].get("parts") or []
+            if turns[idx].get("role") == "user" and parts and not all("functionResponse" in p for p in parts):
+                last_user_idx = idx
+                break
+        cutoff = min(len(turns) - 2, last_user_idx)
         out = []
         for idx, t in enumerate(turns):
             if idx >= cutoff:
@@ -514,12 +527,30 @@ def _compact_turns(
                 if not isinstance(p, dict):
                     continue
                 if "text" in p and isinstance(p["text"], str) and len(p["text"]) > old_part_chars:
-                    new_parts.append({"text": p["text"][:old_part_chars] + "…(省略)"})
+                    # 過去ターンでも末尾の結論や添付要点を残すため先頭65%＋末尾35%で圧縮し、省略事実を明示する
+                    orig_len = len(p["text"])
+                    head = int(old_part_chars * 0.65)
+                    tail = max(120, old_part_chars - head)
+                    omitted = max(0, orig_len - head - tail)
+                    notice = (
+                        f"\n【⚠️ 過去ターン長文省略: 全{orig_len}字のうち中央{omitted}字を省略。"
+                        "省略部分は推測せず、必要なら『過去メッセージが長すぎて中央が読めなかった』と正直に伝えること】\n"
+                    )
+                    new_parts.append({"text": f"{p['text'][:head]}{notice}{p['text'][-tail:]}"})
                 elif "functionResponse" in p and isinstance(p["functionResponse"], dict):
                     fr = dict(p["functionResponse"])
                     resp = dict(fr.get("response") or {})
                     if isinstance(resp.get("result"), str) and len(resp["result"]) > old_part_chars:
-                        resp["result"] = resp["result"][:old_part_chars] + "…(省略)"
+                        orig_len = len(resp["result"])
+                        head = int(old_part_chars * 0.65)
+                        tail = max(120, old_part_chars - head)
+                        omitted = max(0, orig_len - head - tail)
+                        fname = str(fr.get("name") or "tool")
+                        notice = (
+                            f"\n【⚠️ 過去ツール長文省略: `{fname}` 全{orig_len}字のうち中央{omitted}字を省略。"
+                            "省略部分は推測せず未確認と伝えるか再取得すること】\n"
+                        )
+                        resp["result"] = f"{resp['result'][:head]}{notice}{resp['result'][-tail:]}"
                     fr["response"] = resp
                     new_parts.append({"functionResponse": fr})
                 else:

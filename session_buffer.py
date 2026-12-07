@@ -32,14 +32,16 @@ DEFAULT_PRIMARY_EMBED_MODEL = "models/gemini-embedding-2"
 DEFAULT_FALLBACK_EMBED_MODEL = "models/gemini-embedding-001"
 # チャットの体感速度を落とさないための短めタイムアウト（秒）
 DEFAULT_EMBED_TIMEOUT_SEC = 4.0
-# 復元パケット全体の既定文字数予算（要件目安 2,400〜4,000 字の中央値）
-DEFAULT_MAX_RESTORE_CHARS = 3200
+# 復元パケット全体の既定文字数予算（要件目安 2,400〜4,000 字）
+DEFAULT_MAX_RESTORE_CHARS = 3600
 # Hermes-RAG の [Recalled Long-Term Memory] が大きく注入済みの場合の調整予算上限
-RAG_COEXIST_RESTORE_CHARS = 2400
+RAG_COEXIST_RESTORE_CHARS = 2600
 # 直近原文として保持する既定メッセージ数（user/assistant 合計 6 件＝3往復）
 DEFAULT_RECENT_TURNS = 6
-# 1メッセージ単体が突出して長い場合のソフト上限（他ターンや pinned 枠を圧迫しないため）
-SINGLE_MSG_SOFT_CAP = 500
+# 1メッセージ単体が突出して長い場合のソフト上限（長文・@url 添付の要点を崩さず他ターンも守る 900 字）
+SINGLE_MSG_SOFT_CAP = 900
+# --- Attached Context --- (@url / @file 添付) を破棄せず保持する上限文字数
+ATTACHED_CONTEXT_CAP = 1200
 # 論理セッションの有効期限（時間）と、期限切れ後の軽量引き継ぎカード保持日数
 DEFAULT_EXPIRE_HOURS = 24.0
 DEFAULT_ARCHIVE_RETENTION_DAYS = 7.0
@@ -177,24 +179,40 @@ def _strip_injected_noise(text: str) -> tuple[str, int, str]:
     work = _MEMORY_CONTEXT_RE.sub(_collect_rag, work)
     work = _RAG_BLOCK_RE.sub(_collect_rag, work)
     work = _TRAILING_META_QUOTE_RE.sub("", work.rstrip())
-    # 長大な @url 添付コンテキストが付いている場合はユーザー発話本体を優先抽出
+    # @url / @file 添付 (--- Attached Context ---) は全捨てせず先頭末尾を保持し、上限超過時は省略文字数を明示する
     attach_idx = work.find("\n--- Attached Context ---")
     if attach_idx != -1:
         head_u = work[:attach_idx].strip()
-        if head_u:
-            work = head_u
+        tail_ctx = work[attach_idx:].strip()
+        if len(tail_ctx) > ATTACHED_CONTEXT_CAP:
+            orig_len = len(tail_ctx)
+            h = int(ATTACHED_CONTEXT_CAP * 0.7)
+            t = max(120, ATTACHED_CONTEXT_CAP - h - 40)
+            omitted = max(0, orig_len - h - t)
+            tail_ctx = (
+                f"{tail_ctx[:h]}\n"
+                f"【⚠️ 添付長文省略: 添付コンテキスト全{orig_len}字のうち中央{omitted}字を省略。"
+                "省略箇所は推測せず『添付が長すぎて途中が読めなかった』と正直に伝えること】\n"
+                f"{tail_ctx[-t:]}"
+            )
+        work = f"{head_u}\n{tail_ctx}".strip() if head_u else tail_ctx
     clean = re.sub(r"\n{3,}", "\n\n", work).strip()
     rag_joined = "\n".join(rag_texts)
     return clean, len(rag_joined), rag_joined
 
 
 def _detect_pin(role: str, clean_text: str) -> tuple[bool, str]:
-    """ユーザー発話に含まれる訂正・否定・方針決定を検出し pinned フラグを返す。"""
+    """ユーザー発話本体（添付外部記事を除く）に含まれる訂正・否定・方針決定を検出し pinned フラグを返す。"""
     if role != "user" or not clean_text or len(clean_text) < 3:
         return False, ""
-    if _CORRECTION_RE.search(clean_text):
+    # 外部記事（--- Attached Context ---）内の否定表現で誤ピン留めしないよう、ユーザー入力本体のみ判定する
+    attach_idx = clean_text.find("--- Attached Context ---")
+    user_only = clean_text[:attach_idx].strip() if attach_idx != -1 else clean_text
+    if len(user_only) < 3:
+        return False, ""
+    if _CORRECTION_RE.search(user_only):
         return True, "correction"
-    if _DECISION_RE.search(clean_text):
+    if _DECISION_RE.search(user_only):
         return True, "decision"
     return False, ""
 
@@ -220,9 +238,11 @@ def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
 def _soft_clip_message(text: str, cap: int = SINGLE_MSG_SOFT_CAP) -> str:
     if len(text) <= cap:
         return text
-    head = int(cap * 0.7)
-    tail = max(80, cap - head - 16)
-    return f"{text[:head]}…(中略)…{text[-tail:]}"
+    orig_len = len(text)
+    head = int(cap * 0.65)
+    tail = max(80, cap - head - 48)
+    omitted = max(0, orig_len - head - tail)
+    return f"{text[:head]}…【⚠️ 長文省略: 全{orig_len}字中・中央{omitted}字省略/推測禁止】…{text[-tail:]}"
 
 
 def _short_hash(text: str) -> str:

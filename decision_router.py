@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 import time
 from typing import Any
 
@@ -16,6 +17,7 @@ import httpx
 
 DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 MAX_ROUTER_INPUT_CHARS = 2000
+_MEMORY_CONTEXT_RE = re.compile(r"<memory-context\b[^>]*>[\s\S]*?</memory-context>", re.IGNORECASE)
 
 _http_client: httpx.AsyncClient | None = None
 
@@ -53,15 +55,18 @@ def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
         return ""
     content = last.get("content")
     if isinstance(content, str):
-        return content.strip()[:MAX_ROUTER_INPUT_CHARS]
-    if isinstance(content, list):
+        raw = content
+    elif isinstance(content, list):
         parts = [
             str(it.get("text") or "").strip()
             for it in content
             if isinstance(it, dict) and it.get("type") == "text"
         ]
-        return "\n".join(p for p in parts if p).strip()[:MAX_ROUTER_INPUT_CHARS]
-    return ""
+        raw = "\n".join(p for p in parts if p)
+    else:
+        return ""
+    cleaned = _MEMORY_CONTEXT_RE.sub("", raw).strip()
+    return cleaned[:MAX_ROUTER_INPUT_CHARS]
 
 
 async def decide_route(

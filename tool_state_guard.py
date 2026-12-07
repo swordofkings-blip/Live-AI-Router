@@ -55,10 +55,11 @@ _UNTRUSTED_WRAP_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
-# 途中省略の検知パターン（Hermes の web_extract / read_file 省略フッターおよびルーター側トリム）
+# 途中省略の検知パターン（Hermes の web_extract / read_file 省略フッターおよびルーター側長文省略通知）
 _TRUNCATION_MARKERS = (
     "To read the omitted middle",
     "...[中略:",
+    "【⚠️ 長文省略通知:",
     "pages remaining",
     "Output truncated",
     "content truncated",
@@ -71,11 +72,17 @@ _LOCAL_TEXT_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# スクリプト実行・データ取得系コマンド（exit_code=0 でも標準出力が空なら異常の疑いが強いコマンド群）
+_EXPECTS_OUTPUT_CMD_RE = re.compile(
+    r"^\s*(?:python(?:\d+(?:\.\d+)?)?|py|node|curl|wget|Invoke-WebRequest|Invoke-RestMethod|cat|Get-Content|type)\b",
+    re.IGNORECASE,
+)
+
 # 完了・成功を主張している回答表現
 _SUCCESS_CLAIM_RE = re.compile(
     r"(?:完了しました|導入(?:処理)?が?完了|導入しました|配置しました|登録しました|"
     r"作成しました|更新しました|保存しました|修正しました|変更しました|停止しました|"
-    r"実行しました|正常に(?:動作|終了|完了)|成功しました|整いました|"
+    r"実行しました|正常に(?:動作|終了|完了)|成功しました|整いました|確認しました|"
     r"すべて完了|問題なく(?:完了|動作)|successfully\s+(?:installed|created|updated|completed))",
     re.IGNORECASE,
 )
@@ -109,6 +116,7 @@ class ToolRecord:
     truncated: bool = False
     fuzzy_patch: bool = False
     loop_warning: bool = False
+    empty_output_warning: bool = False
 
 
 @dataclass
@@ -164,6 +172,12 @@ class TaskToolState:
                 f"【注意・同一呼び出しループ検知】同じ引数のツール呼び出しを繰り返さないこと。"
                 f"別の手段に切り替えるか、現状を整理して {virtual_reply_tool} で報告すること。"
             )
+        if last.empty_output_warning:
+            return (
+                f"【注意・コマンド出力が空でした】直前の `{last.name}` は終了コード 0 ですが標準出力が空です。"
+                "スクリプトが不完全（main 未実行・途中切れ等）または取得結果が 0 件の可能性があります。"
+                f"出力に無い内容を推測・捏造して回答することは禁止です。スクリプト本体や実行方法を確認するか、空出力だった事実を正直に {virtual_reply_tool} で報告すること。"
+            )
         if last.fuzzy_patch:
             return (
                 f"【注意・曖昧パッチ(block_anchor)】`patch` が近似一致で適用されました。"
@@ -171,9 +185,10 @@ class TaskToolState:
             )
         if last.truncated:
             return (
-                "【注意・出力に途中省略あり】この出力は一部が省略されています。"
-                "ソースコードや設定ファイルをそのまま `write_file` で書き写すと不完全になるため、"
-                "全文が必要な場合は `read_file` で全ページ確認するか `terminal` で直接ダウンロード／コピーすること。"
+                f"【注意・長文による途中省略あり】直前の `{last.name}` の出力は長すぎるため一部が省略されています。"
+                "1) 省略された箇所の内容を推測・補完して回答することは禁止です。読めなかった箇所がある場合は"
+                f"「`{last.name}` の出力が長すぎて途中が読めなかった」とユーザーへ正直に伝えてください。"
+                "2) ソースコードや全文が必要な場合は、`write_file` で書き写さず `read_file`（offset/limit 指定）で分割確認するか `terminal` で直接取得すること。"
             )
         if self.unresolved_failures:
             names = ", ".join(f"{r.name}({r.error_summary[:60]})" for r in self.unresolved_failures[-2:])
@@ -339,10 +354,16 @@ def parse_tool_result(
             ec = obj.get("exit_code")
             if ec is None:
                 ec = obj.get("returncode")
+            out_raw = str(obj.get("output") or "")
             if isinstance(ec, int) and ec != 0:
                 rec.failed = True
-                out_snip = " ".join(str(obj.get("output") or "").split())[:160]
+                out_snip = " ".join(out_raw.split())[:160]
                 rec.error_summary = f"exit_code={ec}: {out_snip}" if out_snip else f"exit_code={ec}"
+            elif (ec == 0 or ec is None) and not out_raw.strip():
+                cmd_str = str((args or {}).get("command") or "")
+                # スクリプト実行やデータ取得コマンドなのに標準出力が完全空文字の場合は捏造防止警告を立てる
+                if _EXPECTS_OUTPUT_CMD_RE.search(cmd_str) and ">" not in cmd_str:
+                    rec.empty_output_warning = True
         elif name == "write_file":
             lint_obj = obj.get("lint")
             if isinstance(lint_obj, dict) and str(lint_obj.get("status") or "").lower() == "error":
@@ -551,7 +572,27 @@ def evaluate_reply_gate(
             suppress_celebratory_say=is_celebratory_say(say_text),
         )
 
-    # 2. コード／設定ファイルを変更した直後に未検証のまま完了宣言している場合（最大1回だけ確認を促す）
+    # 2. 直前のスクリプト／取得コマンドが空出力だったのに、空出力へ触れず確認・完了を主張している場合（捏造防止・最大1回）
+    last = state.last_tool
+    if (
+        last is not None
+        and last.empty_output_warning
+        and verify_bounces < MAX_VERIFY_BOUNCES
+        and claims_ok
+        and not honest_fail
+        and not any(k in (markdown or "") for k in ("空", "出力され", "取得でき", "何も出"))
+    ):
+        return GateDecision(
+            action="bounce_verify",
+            feedback=(
+                "【状態確認NG・空出力からの推測禁止】直前のコマンドは終了コード 0 ですが標準出力が完全に空（0文字）でした。\n"
+                "コマンドから取得できていない内容を推測・捏造して『確認しました』と回答することは禁止です。\n"
+                "1) 実行したスクリプト本体（例: `read_file` で main 実装の有無を確認）や別コマンドで正しく取得し直してください。\n"
+                "2) ユーザーメッセージ内の別テキストから答えた場合でも、コマンド出力が空だった事実は隠さず正直に伝えてください。"
+            ),
+        )
+
+    # 3. コード／設定ファイルを変更した直後に未検証のまま完了宣言している場合（最大1回だけ確認を促す）
     if state.unverified_code_writes and verify_bounces < MAX_VERIFY_BOUNCES and claims_ok:
         files_csv = ", ".join(f"`{p}`" for p in state.unverified_code_writes[:3])
         extra = ""

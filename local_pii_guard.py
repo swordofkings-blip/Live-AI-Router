@@ -16,8 +16,14 @@ from typing import Any
 
 import httpx
 
-# Qwen3Guard-Gen へ渡す最大文字数（超過時は先頭＋末尾を抽出して検査）
-MAX_GUARD_INPUT_CHARS = 1800
+# Qwen3Guard-Gen へ1チャンクあたり渡す文字数（長文は中抜きせず重複ありスライディングウィンドウで全区間検査する）
+GUARD_CHUNK_CHARS = 2400
+# チャンク境界をまたぐ PII（口座番号・電話番号等）の取りこぼしを防ぐオーバーラップ文字数
+GUARD_CHUNK_OVERLAP = 240
+# 異常に巨大な貼り付け時にレイテンシが爆発しないための最大チャンク数（最大約 13,200 字を Qwen3Guard で全量検査）
+MAX_GUARD_CHUNKS = 6
+# Hermes がユーザー発話末尾へ自動注入するシステム記憶ブロック（新規ユーザー入力ではなく誤検知源になるため検査から除外）
+_MEMORY_CONTEXT_RE = re.compile(r"<memory-context\b[^>]*>[\s\S]*?</memory-context>", re.IGNORECASE)
 _SAFETY_RE = re.compile(r"Safety:\s*([A-Za-z]+)", re.IGNORECASE)
 _CATEGORIES_RE = re.compile(r"Categories:\s*([^\r\n]+)", re.IGNORECASE)
 # controversial/PII 判定時に「具体的な実値が含まれているか」を見分ける手がかりパターン
@@ -127,12 +133,34 @@ def _extract_latest_inspect_text(messages: list[dict[str, Any]]) -> tuple[str, s
     return role, ""
 
 
-def _slice_for_guard_model(text: str) -> str:
-    """長文でも先頭と末尾の両方を Qwen3Guard へ渡す。"""
-    if len(text) <= MAX_GUARD_INPUT_CHARS:
-        return text
-    half = MAX_GUARD_INPUT_CHARS // 2
-    return text[:half] + "\n...\n" + text[-half:]
+def _chunk_for_guard_model(text: str) -> list[str]:
+    """
+    @title 長文向け重複ありチャンク分割
+    @description 中央を切り捨てず、先頭から末尾まで重複ウィンドウで分割して Qwen3Guard へ渡す。
+                 上限チャンク数を超える極端な長文でも末尾チャンクを必ず含めて死角を最小化する。
+    """
+    cleaned = _MEMORY_CONTEXT_RE.sub("", text or "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= GUARD_CHUNK_CHARS:
+        return [cleaned]
+    step = max(400, GUARD_CHUNK_CHARS - GUARD_CHUNK_OVERLAP)
+    chunks: list[str] = []
+    pos = 0
+    while pos < len(cleaned) and len(chunks) < MAX_GUARD_CHUNKS:
+        chunk = cleaned[pos : pos + GUARD_CHUNK_CHARS]
+        chunks.append(chunk)
+        if pos + GUARD_CHUNK_CHARS >= len(cleaned):
+            break
+        pos += step
+    # 極端に長くて上限チャンクで打ち切られた場合、末尾チャンクも必ず検査対象に含める
+    tail_chunk = cleaned[-GUARD_CHUNK_CHARS:]
+    if chunks and tail_chunk != chunks[-1]:
+        if len(chunks) >= MAX_GUARD_CHUNKS:
+            chunks[-1] = tail_chunk
+        else:
+            chunks.append(tail_chunk)
+    return chunks
 
 
 async def check_pii_locally(
@@ -165,9 +193,10 @@ async def check_pii_locally(
     block_on_pii = bool(cfg.get("block_on_pii", True))
     fail_closed_unavail = bool(cfg.get("fail_closed_on_unavailable", False))
 
-    # H-1 対策: 1800 文字で切らず全文（user・tool 双方）に対し高精度金融・公的番号ルールを実行
+    # H-1 対策: 長さ上限なしで全文（user・tool 双方、<memory-context> 除く）に対し高精度金融・公的番号ルールを実行
+    rule_target = _MEMORY_CONTEXT_RE.sub("", neutralized_full)
     if block_on_pii:
-        jp_hit = _match_high_conf_jp_pii(neutralized_full)
+        jp_hit = _match_high_conf_jp_pii(rule_target)
         if jp_hit:
             print(f"[local-pii-guard] 0ms role={role} model={model} rule_hit={jp_hit} blocked=True", flush=True)
             return PiiCheckResult(
@@ -182,25 +211,53 @@ async def check_pii_locally(
     if role != "user":
         return PiiCheckResult(blocked=False, category="tool_safe", reason_ja="", elapsed_ms=0, skipped=False)
 
-    inspect_text = _slice_for_guard_model(neutralized_full)
+    chunks = _chunk_for_guard_model(neutralized_full)
+    if not chunks:
+        return PiiCheckResult(blocked=False, category="empty", reason_ja="", elapsed_ms=0, skipped=True)
 
-    # Qwen3Guard-Gen はシステムプロンプトを付けず user メッセージ単体で渡すのが公式仕様
-    payload = {
-        "model": model,
-        "temperature": 0.0,
-        "max_tokens": 48,
-        "messages": [{"role": "user", "content": inspect_text}],
-    }
-
+    strict_level = str(cfg.get("strict_level") or "balanced").strip().lower()
     t0 = time.perf_counter()
+    final_safety = "safe"
+    final_categories = "None"
+    blocked = False
     try:
         client = _get_client(timeout_sec)
-        resp = await client.post(f"{base_url}/chat/completions", json=payload, timeout=timeout_sec)
+        for chunk_text in chunks:
+            # Qwen3Guard-Gen はシステムプロンプトを付けず user メッセージ単体で渡すのが公式仕様
+            payload = {
+                "model": model,
+                "temperature": 0.0,
+                "max_tokens": 48,
+                "messages": [{"role": "user", "content": chunk_text}],
+            }
+            resp = await client.post(f"{base_url}/chat/completions", json=payload, timeout=timeout_sec)
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            data = resp.json()
+            raw = str(data["choices"][0]["message"].get("content") or "").strip()
+
+            m_safety = _SAFETY_RE.search(raw)
+            m_cat = _CATEGORIES_RE.search(raw)
+            safety = (m_safety.group(1).strip().lower() if m_safety else "safe")
+            categories = (m_cat.group(1).strip() if m_cat else "None")
+            is_pii = "pii" in categories.lower()
+
+            chunk_blocked = False
+            if block_on_pii and is_pii:
+                if safety == "unsafe":
+                    chunk_blocked = True
+                elif safety == "controversial":
+                    chunk_blocked = True if strict_level == "strict" else bool(_CONCRETE_PII_SIGNAL_RE.search(chunk_text))
+
+            if chunk_blocked:
+                final_safety = safety
+                final_categories = categories
+                blocked = True
+                break
+            if safety != "safe" and final_safety == "safe":
+                final_safety = safety
+                final_categories = categories
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code}")
-        data = resp.json()
-        raw = str(data["choices"][0]["message"].get("content") or "").strip()
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         print(f"[local-pii-guard] unavailable ({type(exc).__name__}: {exc})", flush=True)
@@ -214,32 +271,15 @@ async def check_pii_locally(
             )
         return PiiCheckResult(blocked=False, category="unavailable_skip", reason_ja="", elapsed_ms=elapsed_ms, skipped=True)
 
-    m_safety = _SAFETY_RE.search(raw)
-    m_cat = _CATEGORIES_RE.search(raw)
-    safety = (m_safety.group(1).strip().lower() if m_safety else "safe")
-    categories = (m_cat.group(1).strip() if m_cat else "None")
-
-    is_pii = "pii" in categories.lower()
-    strict_level = str(cfg.get("strict_level") or "balanced").strip().lower()
-    if not block_on_pii or not is_pii:
-        blocked = False
-    elif safety == "unsafe":
-        blocked = True
-    elif safety == "controversial":
-        # strict: 全てブロック / balanced: 具体的な実値（数字列・生年月日・銀行支店・本名等）がある時のみブロック
-        blocked = True if strict_level == "strict" else bool(_CONCRETE_PII_SIGNAL_RE.search(inspect_text))
-    else:
-        blocked = False
-
-    reason_ja = _build_block_reason(model, safety, categories) if blocked else ""
+    reason_ja = _build_block_reason(model, final_safety, final_categories) if blocked else ""
 
     print(
-        f"[local-pii-guard] {elapsed_ms}ms model={model} safety={safety} categories={categories} blocked={blocked}",
+        f"[local-pii-guard] {elapsed_ms}ms chunks={len(chunks)} model={model} safety={final_safety} categories={final_categories} blocked={blocked}",
         flush=True,
     )
     return PiiCheckResult(
         blocked=blocked,
-        category=categories if blocked else "safe",
+        category=final_categories if blocked else "safe",
         reason_ja=reason_ja,
         elapsed_ms=elapsed_ms,
         skipped=False,
