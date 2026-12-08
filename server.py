@@ -31,6 +31,8 @@ from api_key_store import get_api_key
 from decision_router import decide_route
 from gemini_image_backend import call_gemini_image
 from irodori_say import (
+    _strip_stray_say_tags,
+    _strip_trailing_voice_quotes,
     is_background_request,
     process_say_output,
     say_system_instruction,
@@ -292,9 +294,30 @@ def _local_ui_system_instruction(cfg: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _messages_request_say_tag(messages: list[dict[str, Any]]) -> bool:
+    """クライアント（Hermes SOUL.md 等）のシステムプロンプトが <say> タグを要求しているか判定する。"""
+    for m in messages:
+        if m.get("role") != "system":
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and "<say>" in c.lower():
+            return True
+        if isinstance(c, list):
+            for it in c:
+                if isinstance(it, dict) and isinstance(it.get("text"), str) and "<say>" in it["text"].lower():
+                    return True
+    return False
+
+
 def _inject_hint_into_messages(messages: list[dict[str, Any]], hint: str, say_inst: str) -> list[dict[str, Any]]:
-    """OpenAI 互換バックエンド向けに Router ヒントと <say> 指示を非破壊で差し込む。"""
-    cloned = [dict(m) for m in messages]
+    """OpenAI 互換バックエンド向けに Router ヒントと補助指示を非破壊で差し込み、過去履歴の `> 🔊` 模倣を防ぐ。"""
+    cloned: list[dict[str, Any]] = []
+    for m in messages:
+        item = dict(m)
+        # 過去 assistant 応答末尾の `> 🔊 ...` を除去し、ローカルモデルが <say> の代わりに `> 🔊` を模倣するのを防ぐ
+        if item.get("role") == "assistant" and isinstance(item.get("content"), str) and "🔊" in item["content"]:
+            item["content"] = _strip_trailing_voice_quotes(item["content"])
+        cloned.append(item)
     if say_inst:
         if cloned and cloned[0].get("role") == "system" and isinstance(cloned[0].get("content"), str):
             cloned[0]["content"] = f"{say_inst}\n\n{cloned[0]['content']}"
@@ -592,6 +615,8 @@ async def chat_completions(request: Request):
         tagged_messages = raw_messages
 
     tts_cfg = cfg.get("irodori_tts") or {}
+    tts_mode = str(tts_cfg.get("mode") or "router").strip().lower()
+    client_wants_say = _messages_request_say_tag(tagged_messages)
     is_bg = is_background_request(
         tagged_messages,
         tools=tools,
@@ -606,10 +631,11 @@ async def chat_completions(request: Request):
     known_tags = _tagger.list_known_tag_names() if _tagger is not None else []
     pii_res = await check_pii_locally(tagged_messages, cfg.get("local_pii_guard") or {}, known_tags=known_tags)
     if pii_res.blocked:
+        pii_suppress = is_bg or (tts_mode == "passthrough" and not client_wants_say)
         blocked_text = process_say_output(
             f"{pii_res.reason_ja}\n\n<say>個人情報が含まれていたので、送信しませんでした。</say>",
             tts_cfg,
-            suppress_speech=is_bg,
+            suppress_speech=pii_suppress,
         )
         return _make_response(stream=stream, model="local-pii-guard", content=blocked_text)
 
@@ -664,12 +690,16 @@ async def chat_completions(request: Request):
     router_hint = decision.hint_line if decision else ""
 
     backend_cfg = backends_cfg[chosen_name]
-    enable_say = bool(tts_cfg.get("enabled", False)) and not is_bg
     say_parts = [_local_ui_system_instruction(cfg)]
-    if enable_say:
-        s_inst = say_system_instruction(tts_cfg)
-        if s_inst:
-            say_parts.append(s_inst)
+    if tts_mode == "passthrough":
+        # passthrough 時: Hermes (SOUL.md) 等 <say> を明示要求する通常会話のみ say を許可し、ルーター側からの重複注入はしない
+        enable_say = client_wants_say and not is_bg
+    else:
+        enable_say = bool(tts_cfg.get("enabled", False)) and not is_bg
+        if enable_say:
+            s_inst = say_system_instruction(tts_cfg)
+            if s_inst:
+                say_parts.append(s_inst)
     say_inst = "\n\n".join(p for p in say_parts if p)
 
     # ------------------------------------------------------------------
@@ -743,13 +773,13 @@ async def chat_completions(request: Request):
     final_reasoning = "\n\n".join(p for p in reasoning_parts if p).strip()
     explicit_say = " ".join(p for p in explicit_say_parts if p).strip()
     if final_content and not out_tool_calls:
-        # Stage 2.5: 確定した assistant 応答を（必ず Stage 1 タグ化済みの状態で）セッションバッファへ記録
+        # Stage 2.5: 確定した assistant 応答を（必ず Stage 1 タグ化済み・<say> 除去済みの状態で）セッションバッファへ記録
         if not is_bg and sb_cfg.get("enabled", True) and _session_buffer is not None and sb_res.session_id:
             try:
-                safe_assistant = final_content
+                safe_assistant = _strip_trailing_voice_quotes(_strip_stray_say_tags(final_content))
                 if st_cfg.get("enabled", True) and _tagger is not None:
-                    tagged_a, _ = _tagger.tag_messages([{"role": "assistant", "content": final_content}])
-                    safe_assistant = str(tagged_a[0].get("content") or "") if tagged_a else final_content
+                    tagged_a, _ = _tagger.tag_messages([{"role": "assistant", "content": safe_assistant}])
+                    safe_assistant = str(tagged_a[0].get("content") or "") if tagged_a else safe_assistant
                 await asyncio.to_thread(
                     _session_buffer.record_assistant_reply,
                     sb_res.session_id,
@@ -759,16 +789,30 @@ async def chat_completions(request: Request):
                 )
             except Exception as exc:
                 print(f"[session-buffer] record fail-open ({type(exc).__name__})", flush=True)
-        if explicit_say:
-            final_content = speak_and_format_say(final_content, explicit_say, tts_cfg, suppress_speech=is_bg)
+        say_suppress = is_bg or (tts_mode == "passthrough" and not client_wants_say)
+        if tts_mode == "passthrough":
+            # passthrough 時: 保護バッジ等を先に付けてから末尾に <say> を配置し、Hermes (irodori-notify) で確実に拾わせる
+            if current_turn_tags and st_cfg.get("show_replaced_badge", True):
+                tags_str = "・".join(current_turn_tags)
+                badge = f"> 🛡️ {tags_str}が含まれていたので置き換えておきました"
+                final_content = f"{final_content}\n\n{badge}"
+            if fallback_notice:
+                final_content = f"{final_content}\n\n{fallback_notice}"
+            if explicit_say:
+                final_content = speak_and_format_say(final_content, explicit_say, tts_cfg, suppress_speech=say_suppress)
+            else:
+                final_content = process_say_output(final_content, tts_cfg, suppress_speech=say_suppress)
         else:
-            final_content = process_say_output(final_content, tts_cfg, suppress_speech=is_bg)
-        if current_turn_tags and st_cfg.get("show_replaced_badge", True):
-            tags_str = "・".join(current_turn_tags)
-            badge = f"> 🛡️ {tags_str}が含まれていたので置き換えておきました"
-            final_content = f"{final_content}\n\n{badge}"
-        if fallback_notice:
-            final_content = f"{final_content}\n\n{fallback_notice}"
+            if explicit_say:
+                final_content = speak_and_format_say(final_content, explicit_say, tts_cfg, suppress_speech=say_suppress)
+            else:
+                final_content = process_say_output(final_content, tts_cfg, suppress_speech=say_suppress)
+            if current_turn_tags and st_cfg.get("show_replaced_badge", True):
+                tags_str = "・".join(current_turn_tags)
+                badge = f"> 🛡️ {tags_str}が含まれていたので置き換えておきました"
+                final_content = f"{final_content}\n\n{badge}"
+            if fallback_notice:
+                final_content = f"{final_content}\n\n{fallback_notice}"
 
     return _make_response(
         stream=stream,

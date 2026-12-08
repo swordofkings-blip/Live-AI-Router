@@ -138,7 +138,15 @@ Leave them OFF in `/settings` if you don't need them.
    ```bash
    speech serve irodori-tts-mf --add-voice myvoice=myvoice.voice.gguf --host 127.0.0.1 --port 18080
    ```
-4. Start a local `/say` player (default `http://127.0.0.1:18081/say`, accepting `POST {"text": "...", "voice": "myvoice"}` and synthesizing via `:18080/v1/audio/speech`) and enable **Stage 5** in `/settings`.
+4. Start a local `/say` player (default `http://127.0.0.1:18081/say`, accepting `POST {"text": "...", "voice": "myvoice"}` and synthesizing via `:18080/v1/audio/speech`).
+5. **Recommended (Hermes-only voice output via bundled plugin)**:
+   - Keep `irodori_tts.mode: "passthrough"` (default in `router.example.json`) so Live AI Router passes `<say>...</say>` through only when the client's system prompt (e.g., Hermes `SOUL.md`) requests it, and does not speak on direct API or background calls.
+   - Install the bundled Hermes plugin [`plugins/irodori-notify`](plugins/irodori-notify/) via:
+     ```bash
+     python register-hermes.py --install-irodori-plugin
+     ```
+     (or copy `plugins/irodori-notify` into `<HERMES_HOME>/plugins/irodori-notify` and restart Hermes).
+   - Alternatively, if you use a non-Hermes client, you can enable **Stage 5** directly in `/settings` (`mode: "router"`).
 
 ---
 

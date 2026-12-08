@@ -1,0 +1,5 @@
+name: irodori-notify
+version: 1.0.0
+description: "回答末尾の <say>...</say> を画面から除去し、Irodori 音声サーバー (127.0.0.1:18081/say) で自動再生するプラグイン"
+hooks:
+  - transform_llm_output

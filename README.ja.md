@@ -140,7 +140,15 @@ model:
    ```bash
    speech serve irodori-tts-mf --add-voice myvoice=myvoice.voice.gguf --host 127.0.0.1 --port 18080
    ```
-4. `POST /say`（`{"text": "...", "voice": "myvoice"}` を受けて `:18080/v1/audio/speech` で合成・再生するローカル読み上げサーバー、既定 `http://127.0.0.1:18081/say`）を起動し、`/settings` で **Stage 5** を ON にします。
+4. `POST /say`（`{"text": "...", "voice": "myvoice"}` を受けて `:18080/v1/audio/speech` で合成・再生するローカル読み上げサーバー、既定 `http://127.0.0.1:18081/say`）を起動します。
+5. **推奨構成（同梱の Hermes プラグインで Hermes 出力のみ発話）**:
+   - `router.example.json` 既定の `irodori_tts.mode: "passthrough"` のままにすると、ルーター側では音声発火せず、Hermes（`SOUL.md`）のように `<say>` を要求する通常会話だけ `<say>...</say>` を通過させます（裏処理や外部からの直接呼び出しで勝手に喋りません）。
+   - 同梱の [`plugins/irodori-notify`](plugins/irodori-notify/) を以下で Hermes へ導入し、Hermes を再起動してください：
+     ```bash
+     python register-hermes.py --install-irodori-plugin
+     ```
+     （または `plugins/irodori-notify` を `<HERMES_HOME>/plugins/irodori-notify` へコピー）
+   - Hermes 以外のクライアントでルーター側から直接鳴らしたい場合は、`/settings` で **Stage 5** を ON（`mode: "router"`）にします。
 
 ---
 

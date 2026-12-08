@@ -60,6 +60,11 @@ def main() -> int:
     parser.add_argument("--name", default="live-ai-router", help="登録するプロバイダー ID")
     parser.add_argument("--port", type=int, default=8086, help="Live AI Router のポート番号")
     parser.add_argument("--dry-run", action="store_true", help="書き込まずに検出結果のみ表示")
+    parser.add_argument(
+        "--install-irodori-plugin",
+        action="store_true",
+        help="同梱の plugins/irodori-notify を Hermes の plugins/ へコピー導入する",
+    )
     args = parser.parse_args()
 
     cfg_path = _find_hermes_config(args.config)
@@ -73,19 +78,30 @@ def main() -> int:
 
     if not changed:
         print(f"[完了] '{args.name}' は既に {cfg_path} に登録済みです。")
-        return 0
-
-    if args.dry_run:
+    elif args.dry_run:
         print(f"[dry-run] {cfg_path} へ '{args.name}' ({base_url}) を追加可能です。")
-        return 0
+    else:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        bak_path = cfg_path.with_name(f"{cfg_path.name}.bak.{stamp}")
+        shutil.copy2(cfg_path, bak_path)
+        cfg_path.write_text(updated, encoding="utf-8")
+        print(f"[成功] {cfg_path} に '{args.name}' ({base_url}) を追加しました！")
+        print(f"       バックアップ: {bak_path}")
+        print("       Hermes Desktop の「設定 → プロバイダー → カスタムエンドポイント」から Use を押して切り替えてください。")
 
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    bak_path = cfg_path.with_name(f"{cfg_path.name}.bak.{stamp}")
-    shutil.copy2(cfg_path, bak_path)
-    cfg_path.write_text(updated, encoding="utf-8")
-    print(f"[成功] {cfg_path} に '{args.name}' ({base_url}) を追加しました！")
-    print(f"       バックアップ: {bak_path}")
-    print("       Hermes Desktop の「設定 → プロバイダー → カスタムエンドポイント」から Use を押して切り替えてください。")
+    if args.install_irodori_plugin:
+        src_plugin = Path(__file__).resolve().parent / "plugins" / "irodori-notify"
+        dst_plugin = cfg_path.parent / "plugins" / "irodori-notify"
+        if not src_plugin.is_dir():
+            print(f"[エラー] 同梱プラグインが見つかりません: {src_plugin}", file=sys.stderr)
+            return 1
+        if args.dry_run:
+            print(f"[dry-run] {src_plugin} -> {dst_plugin} へ導入可能です。")
+            return 0
+        dst_plugin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_plugin, dst_plugin, dirs_exist_ok=True)
+        print(f"[成功] irodori-notify プラグインを {dst_plugin} へ導入しました（Hermes 再起動で有効化）。")
+
     return 0
 
 

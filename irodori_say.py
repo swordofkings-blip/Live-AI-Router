@@ -221,6 +221,17 @@ def speak_and_format_say(
     clean_body = _strip_trailing_voice_quotes(_strip_stray_say_tags(body or ""))
     clean_spoken = _clean_spoken_text(spoken or "")
 
+    # passthrough モード時はルーターで音声発火せず、Hermes (irodori-notify) が拾えるよう <say> タグのまま返す
+    if str(cfg.get("mode") or "").strip().lower() == "passthrough":
+        if suppress_speech or not clean_spoken or clean_body.lstrip().startswith(("Self-improvement review", "Nothing to save", "Skipped:")):
+            return clean_body or (body or "").strip()
+        voice_attr = f' voice="{req_voice}"' if req_voice else ""
+        return (
+            f"{clean_body}\n\n<say{voice_attr}>{clean_spoken}</say>"
+            if clean_body
+            else f"<say{voice_attr}>{clean_spoken}</say>"
+        )
+
     enabled = bool(cfg.get("enabled", False)) and not suppress_speech
     if clean_body.lstrip().startswith(("Self-improvement review", "Nothing to save", "Skipped:")):
         enabled = False
@@ -245,6 +256,12 @@ def process_say_output(text: str, cfg: dict[str, Any], suppress_speech: bool = F
     """
     if not text:
         return text
+
+    # passthrough モード時はルーターで音声発火せず、通常応答の <say> をそのまま Hermes へ渡す（裏処理時のみ除去）
+    if str(cfg.get("mode") or "").strip().lower() == "passthrough":
+        if suppress_speech:
+            return _strip_trailing_voice_quotes(_strip_stray_say_tags(text))
+        return text.strip()
 
     match = _TAIL_SAY_RE.search(text)
     if not match:

@@ -68,9 +68,10 @@
   },
   "irodori_tts": {
     "enabled": false,
+    "mode": "passthrough",
     "say_url": "http://127.0.0.1:18081/say",
     "voice": "hermes",
-    "allowed_voices": ["hermes", "hana", "antigravity"],
+    "allowed_voices": ["hermes"],
     "timeout_sec": 2.0,
     "show_spoken_quote": true
   }
